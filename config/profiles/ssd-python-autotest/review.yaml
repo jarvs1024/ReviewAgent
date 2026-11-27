@@ -44,9 +44,8 @@ scoring:
   # auto=按测试文件占比自动切换；test=测试代码即业务代码；business=忽略测试特征
   review_mode: test
   # 低于该严重度的建议不发布（low=不过滤；medium=丢掉 low；high=只留 high）。
-  # 与 prompt 的「所有 severity 都产 suggestion」保持一致：默认不过滤，
-  # 由优先级排序 + max_suggestions / 单文件上限统一截断。
-  min_severity: low
+  # 仓库规则引用（<前缀>-RULE-*）豁免该过滤，仍会发布。
+  min_severity: medium
   # 抽样路径与上限：测试资产量大，只抽检一部分；0=不抽样
   test_sample_paths:
     - testcase/
