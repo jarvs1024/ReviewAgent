@@ -203,22 +203,6 @@ def run(ctx: RunContext) -> dict[str, Any]:
         strategy="patch", amount=float(strat_counts["patch"]),
     )
 
-    if planned.single_file:
-        if not planned.single_file_over_budget:
-            return callbacks.super_call_agent(ctx.ws)
-        # E2BIG 防线: 单文件源码块超预算时不走基类捷径 (基类
-        # _build_user_prompt 无条件内嵌全部源码, MR 1136 即此路径触发
-        # [Errno 7]), 落到 strategy 路径按预算降级 partial/patch
-        fp = planned.files[0]
-        diff_lines, file_lines = len(line_map.get(fp, ())), callbacks.read_line_count(fp, ctx.ws)
-        file_bytes = callbacks.stat_bytes(fp)
-        logger.info(
-            "improve.full_source_budget_downgrade project={} mr={} file={} "
-            "file_bytes={} est_source_bytes={} budget={} -> strategy path (single-file)",
-            ctx.project_id, ctx.mr_iid, fp, file_bytes,
-            file_bytes + file_lines * 7, callbacks.budget_fn(diff_lines),
-        )
-
     if planned.reused:
         _metric_inc(
             "reviewagent_improve_incremental_reuse_total",
@@ -228,38 +212,6 @@ def run(ctx: RunContext) -> dict[str, Any]:
 
     files_to_review = list(planned.files_to_review)
     files_reuse = list(planned.reused)
-
-    # 全局一次 rg 找所有 diff 文件的跨文件 caller 引用 (替代 per-file 重复 rg)
-    # V8: 只对需重检的文件做 rg (reuse 文件不调 LLM, 不需要)
-    # 有动态规则集时走 run_dynamic（四态证据）；否则保持 legacy 直调回调。
-    cross_file_enabled = True
-    if ctx.dynamic_rules is None:
-        cross_file_refs_by_file = callbacks.collect_cross_refs(
-            files_to_review, diff_by_file, str(ctx.ws.worktree),
-        )
-    else:
-        enabled_rules = [r for r in ctx.dynamic_rules.rules if r.enabled]
-        if enabled_rules:
-            evidence = run_dynamic(
-                ctx.dynamic_rules,
-                files=files_to_review,
-                diff_by_file=diff_by_file,
-                worktree=str(ctx.ws.worktree),
-                timeout_s=_DEFAULT_DYNAMIC_TIMEOUT_S,
-                fetch_callback=callbacks.collect_cross_refs,
-            )
-            cross_file_refs_by_file = refs_by_file(evidence, files_to_review)
-            for key, ev in evidence.items():
-                # timeout 已由 dynamic runner（dynamic.timeout）记录，这里跳过避免同一事件两条日志.
-                if ev.degraded and ev.reason != "timeout":
-                    logger.warning(
-                        "dynamic.degraded rule={} provider={} reason={}",
-                        key, ev.provider, ev.reason,
-                    )
-        else:
-            # 规则全部禁用 → 整段不存在（不是空模板）。
-            cross_file_refs_by_file = {}
-            cross_file_enabled = False
 
     # V9: 从 store 取复用文件上轮的 open suggestions (blob 相同 → 仍有效)
     # 只取 state=open (applied/dismissed 不重显); head_sha 用该文件上次检视的 head
@@ -336,6 +288,54 @@ def run(ctx: RunContext) -> dict[str, Any]:
             new_files=new_files,
             cap_truncated=list(planned.cap_truncated),
         )
+
+    if planned.single_file:
+        if not planned.single_file_over_budget:
+            return callbacks.super_call_agent(ctx.ws)
+        # E2BIG 防线: 单文件源码块超预算时不走基类捷径 (基类
+        # _build_user_prompt 无条件内嵌全部源码, MR 1136 即此路径触发
+        # [Errno 7]), 落到 strategy 路径按预算降级 partial/patch
+        fp = planned.files[0]
+        diff_lines, file_lines = len(line_map.get(fp, ())), callbacks.read_line_count(fp, ctx.ws)
+        file_bytes = callbacks.stat_bytes(fp)
+        logger.info(
+            "improve.full_source_budget_downgrade project={} mr={} file={} "
+            "file_bytes={} est_source_bytes={} budget={} -> strategy path (single-file)",
+            ctx.project_id, ctx.mr_iid, fp, file_bytes,
+            file_bytes + file_lines * 7, callbacks.budget_fn(diff_lines),
+        )
+
+    # 全局一次 rg 找所有 diff 文件的跨文件 caller 引用 (替代 per-file 重复 rg)
+    # V8: 只对需重检的文件做 rg (reuse 文件不调 LLM, 不需要)
+    # 有动态规则集时走 run_dynamic（四态证据）；否则保持 legacy 直调回调。
+    cross_file_enabled = True
+    if ctx.dynamic_rules is None:
+        cross_file_refs_by_file = callbacks.collect_cross_refs(
+            files_to_review, diff_by_file, str(ctx.ws.worktree),
+        )
+    else:
+        enabled_rules = [r for r in ctx.dynamic_rules.rules if r.enabled]
+        if enabled_rules:
+            evidence = run_dynamic(
+                ctx.dynamic_rules,
+                files=files_to_review,
+                diff_by_file=diff_by_file,
+                worktree=str(ctx.ws.worktree),
+                timeout_s=_DEFAULT_DYNAMIC_TIMEOUT_S,
+                fetch_callback=callbacks.collect_cross_refs,
+            )
+            cross_file_refs_by_file = refs_by_file(evidence, files_to_review)
+            for key, ev in evidence.items():
+                # timeout 已由 dynamic runner（dynamic.timeout）记录，这里跳过避免同一事件两条日志.
+                if ev.degraded and ev.reason != "timeout":
+                    logger.warning(
+                        "dynamic.degraded rule={} provider={} reason={}",
+                        key, ev.provider, ev.reason,
+                    )
+        else:
+            # 规则全部禁用 → 整段不存在（不是空模板）。
+            cross_file_refs_by_file = {}
+            cross_file_enabled = False
 
     reuse_load_degraded = bool(planned.reused) and not files_reuse
     files_llm = files_to_review if files_to_review else list(planned.files)

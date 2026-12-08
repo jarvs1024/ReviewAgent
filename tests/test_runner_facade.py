@@ -228,6 +228,105 @@ def test_failed_chunk_is_not_marked_reviewed(tmp_path, monkeypatch):
     assert "1/2 个分片调用失败" in result["summary_md"]
 
 
+def test_single_file_reused_skips_llm(tmp_path, monkeypatch):
+    """单文件内容未变时先走增量复用，不再触发基类全量 LLM 捷径。"""
+    import reviewagent.telemetry.store as store_mod
+
+    upserted: list[str] = []
+
+    class _Store:
+        def get_file_review_states(self, *_args):
+            return {
+                "a.py": {
+                    "blob_sha": "blob-1",
+                    "head_sha": "old-head",
+                    "profile_fingerprint": "profile-fp",
+                    "ruleset_fingerprint": "ruleset-fp",
+                }
+            }
+
+        def list_suggestions(self, **_kwargs):
+            return []
+
+        def upsert_file_review_state(self, **kwargs):
+            upserted.append(kwargs["file_path"])
+
+    monkeypatch.setattr(store_mod, "get_store", lambda: _Store())
+
+    def _unexpected(*_args, **_kwargs):
+        raise AssertionError("未变更的单文件不应调用 LLM 或采集跨文件引用")
+
+    ctx = _ctx(
+        tmp_path,
+        diff_line_map=lambda: {"a.py": {1}},
+        split_diff=lambda diff_file, files: {fp: "+x = 1\n" for fp in files},
+        head_sha=lambda: "head-1",
+        blob_sha=lambda fp, ws: "blob-1",
+        collect_cross_refs=_unexpected,
+        super_call_agent=_unexpected,
+        call_chunk=_unexpected,
+    )
+    ctx.policy = SimpleNamespace(
+        extract_symbols=lambda diff: ["x"],
+        score_suggestion=lambda s: 100,
+        test_feature_density=lambda fp, n: 0.0,
+    )
+
+    result = run(ctx)
+
+    assert result["summary_md"] == "## 改进总览\n\n未发现问题。"
+    assert upserted == ["a.py"]
+
+
+def test_single_file_changed_uses_super_shortcut(tmp_path, monkeypatch):
+    """单文件内容变化时仍保留原基类捷径，避免额外分片开销。"""
+    import reviewagent.telemetry.store as store_mod
+
+    class _Store:
+        def get_file_review_states(self, *_args):
+            return {
+                "a.py": {
+                    "blob_sha": "old-blob",
+                    "head_sha": "old-head",
+                    "profile_fingerprint": "profile-fp",
+                    "ruleset_fingerprint": "ruleset-fp",
+                }
+            }
+
+        def list_suggestions(self, **_kwargs):
+            return []
+
+    monkeypatch.setattr(store_mod, "get_store", lambda: _Store())
+    super_calls: list[object] = []
+
+    def _super(ws):
+        super_calls.append(ws)
+        return {"summary_md": "## 改进总览\n\n未发现问题。", "suggestions": []}
+
+    def _unexpected_chunk(*_args, **_kwargs):
+        raise AssertionError("单文件捷径不应再进入分片路径")
+
+    ctx = _ctx(
+        tmp_path,
+        diff_line_map=lambda: {"a.py": {1}},
+        split_diff=lambda diff_file, files: {fp: "+x = 1\n" for fp in files},
+        head_sha=lambda: "head-1",
+        blob_sha=lambda fp, ws: "new-blob",
+        super_call_agent=_super,
+        call_chunk=_unexpected_chunk,
+    )
+    ctx.policy = SimpleNamespace(
+        extract_symbols=lambda diff: ["x"],
+        score_suggestion=lambda s: 100,
+        test_feature_density=lambda fp, n: 0.0,
+    )
+
+    result = run(ctx)
+
+    assert result["summary_md"] == "## 改进总览\n\n未发现问题。"
+    assert super_calls == [ctx.ws]
+
+
 def test_run_raises_when_all_chunks_fail(tmp_path):
     """全部 chunk 失败 → 整体失败.
 

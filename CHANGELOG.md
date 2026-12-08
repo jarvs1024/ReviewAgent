@@ -15,6 +15,9 @@
 
 ### Fixed
 
+- **单文件 MR 未变更时不再重复调用 LLM**：单文件捷径移到增量复用判断之后；文件 blob
+  未变时直接复用上轮结果，文件真正变化时仍走原基类捷径，避免重复 push 或 `/adopt`
+  后内容未变触发全量检视。
 - **improve 全部 LLM 分片失败时不再冒充「成功 / 未发现问题」**：失败分片此前只打日志、
   用空结果占位，`merge_chunks` 把空结果包装成「未发现问题」，run 仍记 `success` ——
   实测 MR !1312 在 qoder-sdk 额度耗尽时，describe 正确 failed，improve 却报
