@@ -359,6 +359,7 @@ def run(ctx: RunContext) -> dict[str, Any]:
     )
 
     chunk_results: list[dict[str, Any]] = []
+    failed_chunks: list[tuple[str, BaseException]] = []
     # 失败的 chunk 不能写 reviewed_file_state：否则下一轮增量会按"已检视 0 条"
     # 复用，一次 LLM 抖动就会让该文件永久跳过检视.
     reviewed_ok: set[str] = set(files_reuse)
@@ -417,8 +418,19 @@ def run(ctx: RunContext) -> dict[str, Any]:
                     "improve.chunk_failed project={} mr={} file={} err={}",
                     ctx.project_id, ctx.mr_iid, label, e,
                 )
+                failed_chunks.append((label, e))
                 # 单个 chunk 失败不影响其他 (batch 失败 = 全组空结果, 不拆分重试)
                 chunk_results.append({"summary_md": "", "suggestions": []})
+
+    # 全部 chunk 都失败 → 整体失败. 否则 merge_chunks 会把空结果包装成
+    # 「未发现问题」, run 记 success, provider 故障 (限流/超时) 被静默吞掉.
+    if groups and len(failed_chunks) == len(groups):
+        last_label, last_err = failed_chunks[-1]
+        logger.error(
+            "improve.all_chunks_failed project={} mr={} chunks={} last_file={} err={}",
+            ctx.project_id, ctx.mr_iid, len(failed_chunks), last_label, last_err,
+        )
+        raise last_err
 
     # 汇总 token 统计交回门面写入 _last_oc_result (主线程安全写入)
     callbacks.set_token_summary(
@@ -445,7 +457,7 @@ def run(ctx: RunContext) -> dict[str, Any]:
 
     # skipped_files 已含 test_skipped (上文 planned.test_skipped)
     # V6 软阈值化后不再有"限额 overflow 丢弃"——overflow 文件降级为 patch 仍进 LLM
-    return merge_chunks(
+    merged = merge_chunks(
         chunk_results,
         cfg=ctx.cfg,
         score_fn=ctx.policy.score_suggestion,
@@ -454,6 +466,19 @@ def run(ctx: RunContext) -> dict[str, Any]:
         new_files=new_files,
         cap_truncated=list(planned.cap_truncated),
     )
+    # 部分分片失败仍是 success, 但必须在汇总里注明, 否则「未发现问题」与
+    # 「有文件没检视」无法区分.
+    if failed_chunks:
+        logger.warning(
+            "improve.chunks_partial_failed project={} mr={} failed={} total={}",
+            ctx.project_id, ctx.mr_iid, len(failed_chunks), len(groups),
+        )
+        merged["summary_md"] = (
+            (merged.get("summary_md") or "").rstrip()
+            + f"\n\n> ⚠️ 本次有 {len(failed_chunks)}/{len(groups)} 个分片调用失败，"
+            "检视结果可能不完整。"
+        )
+    return merged
 
 
 __all__ = [

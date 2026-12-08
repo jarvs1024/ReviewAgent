@@ -15,6 +15,12 @@
 
 ### Fixed
 
+- **improve 全部 LLM 分片失败时不再冒充「成功 / 未发现问题」**：失败分片此前只打日志、
+  用空结果占位，`merge_chunks` 把空结果包装成「未发现问题」，run 仍记 `success` ——
+  实测 MR !1312 在 qoder-sdk 额度耗尽时，describe 正确 failed，improve 却报
+  success（0 token / 0 建议）并照常发布汇总 note，故障被静默掩盖。现在：
+  全部 chunk 失败 → 抛出最后一次的错误，run 记 `failed`（不再发布汇总）；
+  部分分片失败仍是 success，但汇总 note 会注明「N/M 个分片调用失败，检视结果可能不完整」。
 - **检视汇总的「采纳率」不再出现两个口径**：`/api/v1/telemetry/mr/{proj}/{iid}/stats`
   此前用 `adopted / processed`（不含待处理），而「检视汇总」note 与周报用
   `applied / 总建议数`（含待处理）—— 同一份数据能算出两个数：
