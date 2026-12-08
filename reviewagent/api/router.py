@@ -13,7 +13,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 
 from reviewagent.logging_setup import logger
 from reviewagent.telemetry.store import get_store, is_effective_action
@@ -363,3 +363,79 @@ async def read_weekly_report(name: str) -> dict[str, Any]:
     if not path.exists():
         raise HTTPException(404, f"report not found: {name}")
     return {"name": name, "json": json.loads(path.read_text(encoding="utf-8"))}
+
+
+# ---------- 人工重试 (TestMate 看板「重试」按钮) ----------
+
+_RETRYABLE_COMMANDS = ("describe", "improve")
+
+
+@router.post("/mrs/{project_id}/{mr_iid}/retry")
+async def retry_mr_run(
+    project_id: int, mr_iid: int, payload: dict[str, Any] = Body(...)
+) -> dict[str, Any]:
+    """把一次失败的评审命令重新入队 (只入队, 由 worker 消费).
+
+    ⚠️ 重跑按 MR **当前 HEAD** 执行, 不是重放失败那次的旧 commit
+       (入队 payload 不带 sha, worker 执行时才读仓库 HEAD).
+    ⚠️ redis/rq 延迟导入 —— 只读 API 与本地单测不需要装 redis.
+    """
+    command = str(payload.get("command") or "")
+    if command not in _RETRYABLE_COMMANDS:
+        raise HTTPException(400, f"unsupported command: {command or '(empty)'}")
+
+    run_id = payload.get("run_id")
+    if run_id is not None:
+        try:
+            run_id = int(run_id)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"invalid run_id: {run_id!r}")
+        s = get_store()
+        with s._conn() as conn:  # noqa: SLF001 - 与 run_detail 同风格
+            row = conn.execute(
+                "SELECT project_id, mr_iid, command, status FROM review_runs"
+                " WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        if not row:
+            raise HTTPException(404, f"run not found: {run_id}")
+        if int(row["project_id"]) != project_id or int(row["mr_iid"]) != mr_iid:
+            raise HTTPException(400, f"run {run_id} 不属于该 MR")
+        if row["command"] != command:
+            raise HTTPException(
+                400, f"run {run_id} 的 command 是 {row['command']}, 与请求不一致"
+            )
+        if row["status"] != "failed":
+            raise HTTPException(
+                409, f"run {run_id} 当前状态是 {row['status']}, 只有 failed 才能重试"
+            )
+
+    from reviewagent.workers.tasks import (
+        _active_chain_job_for_mr,
+        enqueue_mr_chain,
+    )
+
+    active = _active_chain_job_for_mr(project_id, mr_iid)
+    if active:
+        raise HTTPException(
+            409, f"该 MR 已有在途评审任务 (job {active}), 请稍后再试"
+        )
+
+    actor = str(payload.get("actor_username") or "") or "manual-retry"
+    try:
+        job_ids = enqueue_mr_chain(
+            commands=(command,),
+            project_id=project_id,
+            mr_iid=mr_iid,
+            triggered_by="manual-retry",
+            actor_username=actor,
+        )
+    except Exception as e:  # noqa: BLE001 - redis 不可用等入队故障 → 503
+        logger.exception("manual retry enqueue failed")
+        raise HTTPException(503, f"入队失败: {type(e).__name__}: {e}")
+
+    logger.info(
+        "manual retry enqueued: mr={}/{} command={} run_id={} jobs={} by={}",
+        project_id, mr_iid, command, run_id, job_ids, actor,
+    )
+    return {"enqueued": True, "command": command, "job_ids": job_ids}

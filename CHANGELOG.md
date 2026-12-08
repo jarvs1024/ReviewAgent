@@ -5,6 +5,14 @@
 
 ## Unreleased
 
+### Added
+
+- **人工重试失败的检视命令**：新增 `POST /api/v1/telemetry/mrs/{project}/{iid}/retry`
+  （body `{command, run_id?, actor_username?}`），供 TestMate 看板在运行历史里对
+  `failed` 的 run 点「重试」。行为：只入队（`triggered_by=manual-retry`），复用
+  `/webhook` 的 chain job 与同 MR 去重/lock；带 `run_id` 时校验归属与状态，已有在途
+  任务返回 409。注意重跑按 MR **当前 HEAD** 执行，不是重放失败那次的旧 commit。
+
 ### Fixed
 
 - **检视汇总的「采纳率」不再出现两个口径**：`/api/v1/telemetry/mr/{proj}/{iid}/stats`

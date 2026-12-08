@@ -230,6 +230,8 @@ def test_every_route_is_registered(client) -> None:
     }
     registered.discard("/api/v1/telemetry/runs/{run_id}")  # 单独用例覆盖
     registered.discard("/api/v1/telemetry/weekly-reports/{name}")  # 单独用例覆盖
+    # 写接口 (POST) —— 由 test_telemetry_api_params 的 retry 用例覆盖
+    registered.discard("/api/v1/telemetry/mrs/{project_id}/{mr_iid}/retry")
     listed = {_resolve(p) for p, _ in ALL_ENDPOINTS}
     missing = registered - listed
     assert not missing, f"以下端点未登记进契约表: {sorted(missing)}"

@@ -181,3 +181,74 @@ def test_mrs_window_uses_created_at(client):
     assert res.status_code == 200
     body = res.json()
     assert [mr["mr_iid"] for mr in body["mrs"]] == [2]
+
+
+def _fake_tasks(monkeypatch, *, active_job=None):
+    import sys
+    import types
+
+    calls: dict = {}
+    fake = types.ModuleType("reviewagent.workers.tasks")
+    fake._active_chain_job_for_mr = lambda pid, iid: active_job
+
+    def _enqueue(**kwargs):
+        calls.update(kwargs)
+        return ["job-1"]
+
+    fake.enqueue_mr_chain = _enqueue
+    monkeypatch.setitem(sys.modules, "reviewagent.workers.tasks", fake)
+    return calls
+
+
+def test_retry_enqueues_failed_run(client, monkeypatch):
+    from reviewagent.telemetry.models import ReviewRun
+    from reviewagent.telemetry.store import get_store
+
+    s = get_store()
+    run_id = s.insert_run(ReviewRun(34, 1, "improve", "webhook"))
+    s.finish_run(run_id, status="failed", error="qoder-sdk: boom")
+    calls = _fake_tasks(monkeypatch)
+
+    res = client.post(
+        "/api/v1/telemetry/mrs/34/1/retry",
+        json={"command": "improve", "run_id": run_id, "actor_username": "alice"},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json() == {"enqueued": True, "command": "improve", "job_ids": ["job-1"]}
+    assert calls["commands"] == ("improve",)
+    assert (calls["project_id"], calls["mr_iid"]) == (34, 1)
+    assert calls["triggered_by"] == "manual-retry"
+    assert calls["actor_username"] == "alice"
+
+
+def test_retry_rejects_bad_input(client, monkeypatch):
+    from reviewagent.telemetry.models import ReviewRun
+    from reviewagent.telemetry.store import get_store
+
+    s = get_store()
+    ok_id = s.insert_run(ReviewRun(34, 1, "describe", "webhook"))
+    s.finish_run(ok_id, status="success")
+    _fake_tasks(monkeypatch)
+
+    # 非 failed 的 run 不能重试
+    res = client.post(
+        "/api/v1/telemetry/mrs/34/1/retry",
+        json={"command": "describe", "run_id": ok_id},
+    )
+    assert res.status_code == 409
+
+    # run 不属于该 MR
+    res = client.post(
+        "/api/v1/telemetry/mrs/34/2/retry",
+        json={"command": "describe", "run_id": ok_id},
+    )
+    assert res.status_code == 400
+
+    # 未知命令
+    res = client.post("/api/v1/telemetry/mrs/34/1/retry", json={"command": "review"})
+    assert res.status_code == 400
+
+    # 同 MR 已有在途任务
+    _fake_tasks(monkeypatch, active_job="job-active")
+    res = client.post("/api/v1/telemetry/mrs/34/1/retry", json={"command": "improve"})
+    assert res.status_code == 409

@@ -347,6 +347,7 @@
 | GET | `/mrs` | MR 列表 (`project_id` / `state` / `since` / `until` / `limit`); 时间窗口按 `created_at` (与 `/summary` / 周报口径一致); enrich `web_url` |
 | GET | `/mrs/{project_id}/{mr_iid}` | alias of `/mr/{project_id}/{mr_iid}` (兼容 pr-agent 风格) |
 | GET | `/mrs/{project_id}/{mr_iid}/dismissals` | MR 的 dismiss 详情 (含 `dismissed_reason`, 按 `dismissed_at DESC`) |
+| POST | `/mrs/{project_id}/{mr_iid}/retry` | 人工重跑 (TestMate 看板「重试」按钮): body `{command: describe\|improve, run_id?, actor_username?}`; 带 `run_id` 时校验该 run 属于此 MR/命令且 `status=failed`; 同 MR 已有在途 chain job 时 409; 只入队, 按 MR 当前 HEAD 执行 (不重放旧 commit) |
 | GET | `/dismissals` | dismiss 列表 (`project_id` / `mr_iid` / `rule_key` / `since` / `until` / `limit` / `offset`); 时间窗口按 `dismissed_at`; `rule_key` 匹配 `suggestions.rule_keys` CSV 中的完整键; 响应 `total` 是过滤条件整表计数 |
 | GET | `/dismissals/by-rule` | dismiss 按 `suggestions.rule_keys` 聚合 (含 `(no_rule_key)` 兜底 + 每条 rule 的 `reasons[]` 分布) |
 | GET | `/metrics/overview` | `summary` 合并 `suggestion_metrics` (state_counts / severity_counts / action_counts / adopted / dismissed / resolved / adoption_rate) 与 `mr_overview` 全表 MR 状态计数 (`mrs`: total / opened / closed / merged), 不受 `/mrs` 分页 limit 截断 |
