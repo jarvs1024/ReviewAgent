@@ -192,7 +192,7 @@ class Config:
     dismissal_reuse_max_items: int = 8          # prompt 预算: 最多注入几条
     dismissal_reuse_lookback_days: int = 90      # 只看最近 N 天
     dismissal_reuse_min_occurrences: int = 1     # 至少被忽略几次才注入
-    dismissal_reuse_scope: str = "project"       # project=本项目 / global=跨项目
+    dismissal_reuse_scope: str = "project"       # 兼容旧配置；当前始终限定同一 MR
 
     # ---------- 派生路径 ----------
     @property

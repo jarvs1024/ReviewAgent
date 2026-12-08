@@ -104,10 +104,17 @@ class ImproveCommand(BaseCommand):
 
             if not getattr(_cfg, "dismissal_reuse_enabled", False):
                 return ""
+            rule_set = getattr(self, "_rule_set", None)
+            if rule_set is None:
+                from reviewagent.scenario.rules.resolver import active_rule_set
+
+                rule_set = active_rule_set()
             return collect_and_render(
                 config=_cfg,
                 project_id=self.project_id,
+                mr_iid=self.mr_iid,
                 file_paths=[file_path],
+                rule_keys=[rule.key for rule in rule_set.rules],
                 store=getattr(self, "_dismissal_store", None),
             )
         except Exception as e:  # noqa: BLE001
@@ -778,6 +785,8 @@ class ImproveCommand(BaseCommand):
                     + "\n".join(_anchors) + "\n\n"
                 )
 
+            prior_section += self._dismissal_context_section(fp)
+
             sections.append(
                 f"### 文件 {idx}/{n}: `{fp}`\n\n"
                 f"{cross_section}"
@@ -1077,10 +1086,16 @@ class ImproveCommand(BaseCommand):
         except Exception as e:
             logger.warning("improve.list_existing failed (non-fatal): {}", e)
 
+        dismissal_block = (
+            "".join(self._dismissal_context_section(fp) for fp in sorted(line_map))
+            if line_map else self._dismissal_context_section("")
+        )
+
         if not line_map:
             return hardening_prefix(profile) + (
                 f"{repo_ctx_block}"
                 f"{already_suggested_block}"
+                f"{dismissal_block}"
                 "请按你的 system prompt 处理当前 MR 的 diff"
                 "（变更内容见上方附件文件）。"
             )
@@ -1102,6 +1117,7 @@ class ImproveCommand(BaseCommand):
 
         return hardening_prefix(profile) + (
             f"{repo_ctx_block}"
+            f"{dismissal_block}"
             "请按你的 system prompt 处理当前 MR 的 diff\n"
             "（变更内容见上方附件文件）。\n\n"
             "## diff 有效新增行（VALID NEW LINES）\n\n"

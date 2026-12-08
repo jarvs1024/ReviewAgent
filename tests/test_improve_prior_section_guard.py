@@ -171,3 +171,18 @@ def test_chunk_prompt_with_empty_prior_issues():
         )
         assert has_assign, f"`if prior_issues:` 分支 (行 {n.lineno}) 内没有 _anchors 赋值"
 
+
+def test_dismissal_context_is_injected_in_all_prompt_paths():
+    tree = ast.parse(_load_improve_source().read_text(encoding="utf-8"))
+    funcs = {
+        node.name: node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+    }
+    for name in ("_build_chunk_prompt", "_build_batch_prompt", "_build_user_prompt"):
+        calls = [
+            node for node in ast.walk(funcs[name])
+            if isinstance(node, ast.Call)
+            and getattr(node.func, "attr", None) == "_dismissal_context_section"
+        ]
+        assert calls, f"{name} 没有注入历史忽略上下文"
+

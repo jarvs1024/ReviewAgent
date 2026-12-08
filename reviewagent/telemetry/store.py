@@ -131,12 +131,13 @@ CREATE INDEX IF NOT EXISTS idx_actions_suggestion ON suggestion_actions(suggesti
 -- dismissed_patterns: 被忽略意见的「特征指纹」沉淀 (2026-11-24)
 -- 用途: 下次检视时把「历史同类问题已被忽略」注入 prompt, 让 AI 别再提同类建议.
 -- 粒度: pattern_fingerprint (L2 特征) —— 目录模式 + 规则键 + 标题词根;
---       cohort_key (L1 精确) —— 「同一个问题」, 用于跨 MR 精确抑制.
+--       cohort_key (L1 精确) —— 「同一个问题」, 用于当前 MR 内精确匹配.
 -- ⚠️ 只记录「技术判断类」的忽略 (false_positive / preference) ——
 --    out_of_scope / already_fixed 与 AI 判断能力无关, 记录只会污染 prompt.
 CREATE TABLE IF NOT EXISTS dismissed_patterns (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id          INTEGER NOT NULL,
+    mr_iid              INTEGER NOT NULL,   -- 仅当前 MR 的后续检视复用
     pattern_fingerprint TEXT NOT NULL,   -- L2 特征指纹 (24 hex)
     cohort_key          TEXT,              -- L1 精确指纹 (同一处代码)
     rule_key            TEXT,              -- 命中的规则键 (最强信号)
@@ -301,6 +302,15 @@ class Store:
             action_columns = {row[1] for row in conn.execute("PRAGMA table_info(suggestion_actions)")}
             if "adoption_source" not in action_columns:
                 conn.execute("ALTER TABLE suggestion_actions ADD COLUMN adoption_source TEXT")
+            dismissed_pattern_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(dismissed_patterns)")
+            }
+            if "mr_iid" not in dismissed_pattern_columns:
+                conn.execute("ALTER TABLE dismissed_patterns ADD COLUMN mr_iid INTEGER")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_dp_mr "
+                "ON dismissed_patterns(project_id, mr_iid, pattern_fingerprint)"
+            )
             # reviewed_file_state: Task 15 增量复用需感知 profile / RuleSet 变化.
             # 旧库缺列 → NULL（"未知 → 不因指纹拒绝复用"），升级后首次写入补全.
             file_state_columns = {
@@ -1372,6 +1382,7 @@ class Store:
         self,
         *,
         project_id: int,
+        mr_iid: int,
         pattern_fingerprint: str,
         cohort_key: str | None = None,
         rule_key: str | None = None,
@@ -1397,9 +1408,9 @@ class Store:
             cur = conn.execute(
                 """
                 SELECT id, occurrence_count FROM dismissed_patterns
-                WHERE project_id = ? AND pattern_fingerprint = ?
+                WHERE project_id = ? AND mr_iid = ? AND pattern_fingerprint = ?
                 """,
-                (project_id, pattern_fingerprint),
+                (project_id, mr_iid, pattern_fingerprint),
             ).fetchone()
             if cur is not None:
                 conn.execute(
@@ -1423,15 +1434,15 @@ class Store:
             cur2 = conn.execute(
                 """
                 INSERT INTO dismissed_patterns (
-                    project_id, pattern_fingerprint, cohort_key, rule_key,
+                    project_id, mr_iid, pattern_fingerprint, cohort_key, rule_key,
                     file_path_pattern, title_signature, severity,
                     dismissed_reason, dismissal_kind, dismissed_by,
                     suggestion_note_id, original_title, original_detail,
                     occurrence_count, created_at, updated_at, last_seen_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
-                    project_id, pattern_fingerprint, cohort_key, rule_key,
+                    project_id, mr_iid, pattern_fingerprint, cohort_key, rule_key,
                     file_path_pattern, title_signature, severity,
                     dismissed_reason, dismissal_kind, dismissed_by,
                     suggestion_note_id, original_title, original_detail,
@@ -1444,6 +1455,7 @@ class Store:
         self,
         *,
         project_id: int,
+        mr_iid: int,
         pattern_fingerprints: list[str] | None = None,
         rule_keys: list[str] | None = None,
         cohort_keys: list[str] | None = None,
@@ -1454,18 +1466,19 @@ class Store:
     ) -> list[dict]:
         """检索历史「被忽略意见」, 供下次检视注入 prompt.
 
-        三个检索维度 (OR 关系, 任一命中即返回):
+        始终限定当前 project_id + mr_iid；三个检索维度在 MR 内再做 OR 过滤:
           · pattern_fingerprints —— L2 特征指纹 (同类问题)
           · rule_keys            —— 规则键 (同一条规则反复被 dismiss)
           · cohort_keys          —— L1 精确指纹 (同一处代码)
+        不传额外维度时返回该 MR 的全部历史忽略 (仍受 kinds / 时间 / 数量限制)。
 
         Args:
             since: ISO 时间下界 (只看最近的); None = 不限.
             min_occurrences: 至少被忽略这么多次才算.
             limit: 最多返回几条 (prompt 预算).
         """
-        where = ["project_id = ?"]
-        params: list[Any] = [project_id]
+        where = ["project_id = ?", "mr_iid = ?"]
+        params: list[Any] = [project_id, mr_iid]
         or_parts: list[str] = []
         if pattern_fingerprints:
             marks = ",".join("?" for _ in pattern_fingerprints)
@@ -1481,9 +1494,6 @@ class Store:
             params.extend(cohort_keys)
         if or_parts:
             where.append("(" + " OR ".join(or_parts) + ")")
-        else:
-            # 没有任何检索条件 → 不返回 (避免误查全表)
-            return []
         if kinds:
             where.append("dismissal_kind IN (" + ",".join("?" for _ in kinds) + ")")
             params.extend(kinds)

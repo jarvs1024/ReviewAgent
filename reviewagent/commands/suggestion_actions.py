@@ -633,6 +633,7 @@ def _record_dismissed_pattern(
         return None
     row_id = store.upsert_dismissed_pattern(
         project_id=project_id,
+        mr_iid=mr_iid,
         pattern_fingerprint=entry["pattern_fingerprint"],
         cohort_key=entry["cohort_key"] or None,
         rule_key=entry["rule_key"] or None,

@@ -1,6 +1,7 @@
 """Unit tests for process_dismiss (/dismiss command flow)."""
 from __future__ import annotations
 
+import dataclasses
 import os
 import pathlib
 import tempfile
@@ -180,6 +181,36 @@ def test_dismiss_writes_audit_action(tmp_telemetry):
     assert dismiss_action["actor_username"] == "root"
     assert dismiss_action["reason"] == "测试 reason"
     assert dismiss_action["head_sha_posted"] == "abc"
+
+
+def test_record_dismissed_pattern_scopes_current_mr(tmp_path, monkeypatch):
+    from reviewagent.commands.suggestion_actions import _record_dismissed_pattern
+    from reviewagent.config import current
+    import reviewagent.config as config_module
+    from reviewagent.telemetry.store import Store
+
+    store = Store(tmp_path / "t.db")
+    cfg = dataclasses.replace(
+        current(), dismissal_reuse_enabled=True,
+        dismissal_reuse_kinds="false_positive",
+    )
+    monkeypatch.setattr(config_module, "config", cfg)
+    suggestion = {
+        "note_id": "n1", "file_path": "a/b/c.py",
+        "header": "Lock 顺序校验缺失", "rule_keys": "R1",
+        "severity": "medium", "cohort_key": "ck1",
+    }
+
+    row_id = _record_dismissed_pattern(
+        store, project_id=7, mr_iid=1, suggestion=suggestion,
+        reason="误报", actor_username="alice",
+    )
+
+    assert row_id is not None
+    rows = store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1"])
+    assert len(rows) == 1
+    assert rows[0]["mr_iid"] == 1
+    assert store.list_dismissed_patterns(project_id=7, mr_iid=2, rule_keys=["R1"]) == []
 
 
 def _get_store():

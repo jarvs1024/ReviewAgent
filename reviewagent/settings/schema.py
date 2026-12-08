@@ -174,7 +174,7 @@ SCHEMA: tuple[FieldSpec, ...] = (
     FieldSpec("dismissal_reuse_scope", str, "project",
               env="DISMISSAL_REUSE_SCOPE", scope="instance",
               choices=("project", "global"),
-              doc="project=只看本项目历史; global=跨项目"),
+              doc="兼容旧配置；当前历史忽略始终限定同一 MR"),
 )
 
 SCHEMA_BY_NAME: dict[str, FieldSpec] = {spec.name: spec for spec in SCHEMA}

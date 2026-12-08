@@ -665,6 +665,7 @@ def check_dismissal_reuse(cfg: Any) -> str:
     def add(rule: str, *, kind: str = "false_positive", path: str = "a/b/c.py"):
         st.upsert_dismissed_pattern(
             project_id=7,
+            mr_iid=1,
             pattern_fingerprint=pattern_fingerprint(
                 file_path=path, rule_key=rule, header="标题"),
             rule_key=rule,
@@ -691,6 +692,7 @@ def check_dismissal_reuse(cfg: Any) -> str:
         return collect_and_render(
             config=dataclasses.replace(base, **over),
             project_id=7,
+            mr_iid=1,
             file_paths=["a/b/c.py"],
             rule_keys=["R1", "R2"],
             store=st,
@@ -727,6 +729,7 @@ def check_dismissal_reuse(cfg: Any) -> str:
             dismissal_reuse_scope="project",
         ),
         project_id=7,
+        mr_iid=1,
         file_paths=["a/b/c.py"],
         rule_keys=["R1", "R2", "RX0", "RX1", "RX2"],
         store=st,
@@ -747,6 +750,7 @@ def check_dismissal_reuse(cfg: Any) -> str:
             dismissal_reuse_scope="project",
         ),
         project_id=7,
+        mr_iid=1,
         file_paths=["a/b/c.py"],
         rule_keys=["R1", "RZ"],
         store=st,
@@ -765,6 +769,7 @@ def check_dismissal_reuse(cfg: Any) -> str:
             dismissal_reuse_scope="project",
         ),
         project_id=7,
+        mr_iid=1,
         file_paths=["a/b/c.py"],
         rule_keys=["R1"],
         store=st,
@@ -783,6 +788,7 @@ def check_dismissal_reuse(cfg: Any) -> str:
             dismissal_reuse_scope="project",
         ),
         project_id=999,
+        mr_iid=2,
         file_paths=["a/b/c.py"],
         rule_keys=["R1"],
         store=st,

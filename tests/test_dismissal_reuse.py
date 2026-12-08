@@ -7,7 +7,10 @@
 """
 from __future__ import annotations
 
+import dataclasses
+import sqlite3
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from reviewagent.telemetry import dismissal as dm
@@ -126,10 +129,51 @@ def test_dismissal_entry_skips_unreusable_and_incomplete():
 def store(tmp_path):
     return Store(tmp_path / "t.db")
 
+def test_store_migrates_legacy_dismissed_patterns(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE dismissed_patterns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL,
+                pattern_fingerprint TEXT NOT NULL,
+                cohort_key TEXT,
+                rule_key TEXT,
+                file_path_pattern TEXT,
+                title_signature TEXT,
+                severity TEXT,
+                dismissed_reason TEXT,
+                dismissal_kind TEXT,
+                dismissed_by TEXT,
+                suggestion_note_id TEXT,
+                original_title TEXT,
+                original_detail TEXT,
+                occurrence_count INTEGER DEFAULT 1,
+                created_at TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP,
+                last_seen_at TIMESTAMP
+            )
+            """
+        )
+
+    store = Store(db_path)
+    _entry(store, fp="legacy-fp", rule="R1", mr_iid=1)
+
+    with sqlite3.connect(db_path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(dismissed_patterns)")}
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(dismissed_patterns)")}
+    assert "mr_iid" in columns
+    assert "idx_dp_mr" in indexes
+    assert store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1"])[0][
+        "pattern_fingerprint"
+    ] == "legacy-fp"
+
 def _entry(store, *, fp="fp-1", rule="R1", kind="false_positive",
-           cohort="ck1", reason="误报"):
+           cohort="ck1", reason="误报", mr_iid=1):
     return store.upsert_dismissed_pattern(
         project_id=7,
+        mr_iid=mr_iid,
         pattern_fingerprint=fp,
         cohort_key=cohort,
         rule_key=rule,
@@ -146,62 +190,74 @@ def _entry(store, *, fp="fp-1", rule="R1", kind="false_positive",
 def test_upsert_creates_then_accumulates(store):
     rid = _entry(store)
     assert rid > 0
-    rows = store.list_dismissed_patterns(project_id=7, rule_keys=["R1"])
+    rows = store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1"])
     assert len(rows) == 1
     assert rows[0]["occurrence_count"] == 1
     # 同一 fp 再来 → count 累加, 不新增行
     _entry(store, reason="还是误报")
-    rows = store.list_dismissed_patterns(project_id=7, rule_keys=["R1"])
+    rows = store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1"])
     assert len(rows) == 1, "不应新增行"
     assert rows[0]["occurrence_count"] == 2
     assert rows[0]["dismissed_reason"] == "还是误报"
 
-def test_list_requires_some_filter(store):
-    _entry(store)
-    # 无任何检索条件 → 不返回 (避免误查全表)
-    assert store.list_dismissed_patterns(project_id=7) == []
+def test_list_without_extra_filter_returns_current_mr_only(store):
+    _entry(store, fp="fp-1", rule="R1", mr_iid=1)
+    _entry(store, fp="fp-2", rule="R2", mr_iid=2)
+    rows = store.list_dismissed_patterns(project_id=7, mr_iid=1)
+    assert [r["pattern_fingerprint"] for r in rows] == ["fp-1"]
+
+
+def test_upsert_occurrences_are_isolated_by_mr(store):
+    _entry(store, fp="same-fp", rule="R1", mr_iid=1)
+    _entry(store, fp="same-fp", rule="R1", mr_iid=1)
+    _entry(store, fp="same-fp", rule="R1", mr_iid=2)
+    mr1 = store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1"])
+    mr2 = store.list_dismissed_patterns(project_id=7, mr_iid=2, rule_keys=["R1"])
+    assert len(mr1) == len(mr2) == 1
+    assert mr1[0]["occurrence_count"] == 2
+    assert mr2[0]["occurrence_count"] == 1
 
 def test_list_by_pattern_rule_and_cohort(store):
     _entry(store, fp="fp-A", rule="RA", cohort="ckA")
     _entry(store, fp="fp-B", rule="RB", cohort="ckB")
-    by_pat = store.list_dismissed_patterns(project_id=7, pattern_fingerprints=["fp-A"])
+    by_pat = store.list_dismissed_patterns(project_id=7, mr_iid=1, pattern_fingerprints=["fp-A"])
     assert [r["pattern_fingerprint"] for r in by_pat] == ["fp-A"]
-    by_rule = store.list_dismissed_patterns(project_id=7, rule_keys=["RB"])
+    by_rule = store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["RB"])
     assert [r["rule_key"] for r in by_rule] == ["RB"]
-    by_cohort = store.list_dismissed_patterns(project_id=7, cohort_keys=["ckA"])
+    by_cohort = store.list_dismissed_patterns(project_id=7, mr_iid=1, cohort_keys=["ckA"])
     assert [r["cohort_key"] for r in by_cohort] == ["ckA"]
 
 def test_list_filters_kind_occurrences_and_project(store):
     _entry(store, fp="fp-1", rule="R1", kind="false_positive")
     _entry(store, fp="fp-2", rule="R2", kind="preference")
     # kind 过滤
-    rows = store.list_dismissed_patterns(project_id=7, rule_keys=["R1", "R2"],
+    rows = store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1", "R2"],
                                          kinds=("false_positive",))
     assert [r["rule_key"] for r in rows] == ["R1"]
     # project 隔离
-    assert store.list_dismissed_patterns(project_id=99, rule_keys=["R1"]) == []
+    assert store.list_dismissed_patterns(project_id=99, mr_iid=1, rule_keys=["R1"]) == []
 
 def test_list_min_occurrences(store):
     _entry(store, fp="fp-1", rule="R1")
     _entry(store, fp="fp-1", rule="R1")
-    assert store.list_dismissed_patterns(project_id=7, rule_keys=["R1"],
+    assert store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1"],
                                          min_occurrences=2)
-    assert not store.list_dismissed_patterns(project_id=7, rule_keys=["R1"],
+    assert not store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1"],
                                              min_occurrences=3)
 
 def test_list_since_filters_old(store):
     _entry(store, fp="fp-1", rule="R1")
     future = (datetime.now(UTC) + timedelta(days=1)).isoformat()
-    assert store.list_dismissed_patterns(project_id=7, rule_keys=["R1"],
+    assert store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1"],
                                          since=future) == []
     past = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-    assert store.list_dismissed_patterns(project_id=7, rule_keys=["R1"],
+    assert store.list_dismissed_patterns(project_id=7, mr_iid=1, rule_keys=["R1"],
                                          since=past)
 
 def test_list_limit(store):
     for i in range(5):
         _entry(store, fp=f"fp-{i}", rule=f"R{i}")
-    assert len(store.list_dismissed_patterns(project_id=7,
+    assert len(store.list_dismissed_patterns(project_id=7, mr_iid=1,
                                              rule_keys=[f"R{i}" for i in range(5)],
                                              limit=3)) == 3
 
@@ -248,24 +304,75 @@ def test_collect_disabled_returns_empty(store):
     class _Off(_Cfg):
         dismissal_reuse_enabled = False
     _entry(store, fp="fp-1", rule="R1")
-    assert collect_and_render(config=_Off(), project_id=7,
+    assert collect_and_render(config=_Off(), project_id=7, mr_iid=1,
                                file_paths=["a/b.py"], rule_keys=["R1"],
                                store=store) == ""
 
 def test_collect_and_render_enabled(store):
     from reviewagent.review.dismissal_context import collect_and_render
     _entry(store, fp="fp-1", rule="R1")
-    out = collect_and_render(config=_Cfg(), project_id=7,
+    out = collect_and_render(config=_Cfg(), project_id=7, mr_iid=1,
                              file_paths=["a/b.py"], rule_keys=["R1"],
                              store=store)
     assert "历史反馈" in out
     assert "误报" in out
+
+def test_collect_is_isolated_by_mr(store):
+    from reviewagent.review.dismissal_context import collect_and_render
+    _entry(store, fp="fp-1", rule="R1", reason="误报", mr_iid=1)
+    _entry(store, fp="fp-2", rule="R2", reason="误报", mr_iid=2)
+    out = collect_and_render(config=_Cfg(), project_id=7, mr_iid=1,
+                             file_paths=["a/b.py"], rule_keys=["R1", "R2"],
+                             store=store)
+    assert "历史反馈" in out
+    assert "R1" in out
+    assert "R2" not in out
+
 
 def test_collect_no_kinds_returns_empty(store):
     from reviewagent.review.dismissal_context import collect_and_render
     class _NoKinds(_Cfg):
         dismissal_reuse_kinds = ""
     _entry(store, fp="fp-1", rule="R1")
-    assert collect_and_render(config=_NoKinds(), project_id=7,
+    assert collect_and_render(config=_NoKinds(), project_id=7, mr_iid=1,
                               file_paths=["a/b.py"], rule_keys=["R1"],
                               store=store) == ""
+
+
+def test_improve_dismissal_context_uses_current_mr_and_rule_keys(tmp_path, monkeypatch):
+    from reviewagent.commands.improve import ImproveCommand
+    from reviewagent.config import current
+    import reviewagent.config as config_module
+
+    store = Store(tmp_path / "t.db")
+    store.upsert_dismissed_pattern(
+        project_id=7, mr_iid=1, pattern_fingerprint="fp-mr1", rule_key="R1",
+        file_path_pattern="a/b/**", title_signature="sig", severity="medium",
+        dismissed_reason="当前 MR 误报", dismissal_kind="false_positive",
+        dismissed_by="alice", original_title="当前 MR 标题",
+    )
+    store.upsert_dismissed_pattern(
+        project_id=7, mr_iid=2, pattern_fingerprint="fp-mr2", rule_key="R1",
+        file_path_pattern="a/b/**", title_signature="sig", severity="medium",
+        dismissed_reason="其他 MR 误报", dismissal_kind="false_positive",
+        dismissed_by="alice", original_title="其他 MR 标题",
+    )
+    cfg = dataclasses.replace(
+        current(), dismissal_reuse_enabled=True,
+        dismissal_reuse_kinds="false_positive",
+        dismissal_reuse_max_items=8,
+        dismissal_reuse_lookback_days=90,
+        dismissal_reuse_min_occurrences=1,
+    )
+    monkeypatch.setattr(config_module, "config", cfg)
+
+    cmd = ImproveCommand.__new__(ImproveCommand)
+    cmd.project_id, cmd.mr_iid = 7, 1
+    cmd._rule_set = SimpleNamespace(rules=(SimpleNamespace(key="R1"),))
+    cmd._dismissal_store = store
+
+    out = cmd._dismissal_context_section("a/b/c.py")
+
+    assert "历史反馈" in out
+    assert "当前 MR 误报" in out
+    assert "其他 MR 误报" not in out

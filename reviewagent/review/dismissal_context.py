@@ -1,8 +1,7 @@
 """历史「被忽略意见」的检索与 prompt 注入 (2026-11-24).
 设计原则 (为什么这样注入):
-  · **只提示, 不压制** —— 阶段 1 只往 prompt 里加「历史反馈」段落,
-    让 AI 自己判断要不要再提同类问题; 跨 MR 的**精确压制**是独立开关,
-    默认关闭 (误杀风险高: 曾经的误报这次可能真的成立).
+  · **只提示, 不压制** —— 只往当前 MR 的后续检视 prompt 里加「历史反馈」段落,
+    让 AI 自己判断要不要再提同类问题; 不跨 MR 复用 (曾经的误报在新 MR 可能成立).
   · **说人话** —— 注入的是「工程师当时说了什么」, 不是抽象的规则编号.
     AI 看到具体原因才学得到; 只给 rule_key 它无法迁移判断.
   · **给逃生口** —— 明确告诉 AI「如果你仍认为必须提, 请说明与历史反馈的差异」,
@@ -41,6 +40,7 @@ def collect_dismissal_context(
     *,
     config,
     project_id: int,
+    mr_iid: int,
     file_paths: list[str] | None = None,
     rule_keys: list[str] | None = None,
     cohort_keys: list[str] | None = None,
@@ -74,6 +74,7 @@ def collect_dismissal_context(
     try:
         rows = store.list_dismissed_patterns(
             project_id=project_id,
+            mr_iid=mr_iid,
             pattern_fingerprints=fps or None,
             rule_keys=rule_keys or None,
             cohort_keys=cohort_keys or None,
@@ -122,6 +123,7 @@ def collect_and_render(
     *,
     config,
     project_id: int,
+    mr_iid: int,
     file_paths: list[str] | None = None,
     rule_keys: list[str] | None = None,
     cohort_keys: list[str] | None = None,
@@ -131,6 +133,7 @@ def collect_and_render(
     rows = collect_dismissal_context(
         config=config,
         project_id=project_id,
+        mr_iid=mr_iid,
         file_paths=file_paths,
         rule_keys=rule_keys,
         cohort_keys=cohort_keys,
