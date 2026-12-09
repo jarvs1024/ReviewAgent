@@ -133,6 +133,14 @@ def _isolate_user_config(tmp_path_factory: pytest.TempPathFactory) -> Iterator[N
 
 
 @pytest.fixture(autouse=True)
+def _mock_run_status_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker 单测默认不访问 GitLab；状态发布用例在用例内覆盖为 spy."""
+    from reviewagent.workers import tasks
+
+    monkeypatch.setattr(tasks, "_publish_status_non_fatal", lambda **_kwargs: None)
+
+
+@pytest.fixture(autouse=True)
 def _restore_config_snapshots() -> Iterator[None]:
     """Snapshot/restore binder's explicit-env and the global current config.
 

@@ -94,7 +94,17 @@ def partition_overflow(
 
 class BaseCommandError(RuntimeError):
     """所有 ReviewAgent 命令共用基类错误."""
-    pass
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        run_id: int | None = None,
+        duration_ms: int | None = None,
+    ):
+        super().__init__(message)
+        self.run_id = run_id
+        self.duration_ms = duration_ms
 
 
 class BaseCommand:
@@ -240,7 +250,12 @@ class BaseCommand:
                     llm_provider=provider_name,
                     duration_ms=duration_ms,
                 )
-                return {"status": "skipped", "reason": f"mr_state={mr_state}"}
+                return {
+                    "status": "skipped",
+                    "reason": f"mr_state={mr_state}",
+                    "duration_ms": duration_ms,
+                    "run_id": run_id,
+                }
 
             # 1.6. 子类 hook: 一次性 / 幂等守卫（describe 的 "只改一次 title" 等场景）
             skip_summary = self._should_skip(mr_dict)
@@ -258,8 +273,9 @@ class BaseCommand:
                     llm_provider=provider_name,
                     duration_ms=duration_ms,
                 )
-                skip_summary.setdefault("status", "skipped")
+                skip_summary["status"] = "skipped"
                 skip_summary["duration_ms"] = duration_ms
+                skip_summary["run_id"] = run_id
                 return skip_summary
 
             # 2. 拉 diff
@@ -348,6 +364,7 @@ class BaseCommand:
             )
             result_summary.setdefault("status", "success")
             result_summary["duration_ms"] = duration_ms
+            result_summary["run_id"] = run_id
             logger.info(
                 "{}.ok project={} mr={} summary={}",
                 self.COMMAND_NAME, self.project_id, self.mr_iid, result_summary,
@@ -369,7 +386,11 @@ class BaseCommand:
                 llm_provider=provider_name,
                 duration_ms=duration_ms,
             )
-            raise BaseCommandError(f"{provider_name} error: {e}") from e
+            raise BaseCommandError(
+                f"{provider_name} error: {e}",
+                run_id=run_id,
+                duration_ms=duration_ms,
+            ) from e
         except (WorkspaceError, GitLabError) as e:
             duration_ms = int((time.monotonic() - t0) * 1000)
             _mark_finished(
@@ -380,9 +401,18 @@ class BaseCommand:
                 llm_provider=provider_name,
                 duration_ms=duration_ms,
             )
-            raise BaseCommandError(f"infra error: {e}") from e
+            raise BaseCommandError(
+                f"infra error: {e}",
+                run_id=run_id,
+                duration_ms=duration_ms,
+            ) from e
         except Exception as e:
             duration_ms = int((time.monotonic() - t0) * 1000)
+            try:
+                e.run_id = run_id
+                e.duration_ms = duration_ms
+            except Exception:
+                pass
             _mark_finished(
                 run_id, status="failed", error=f"unexpected: {e}",
                 model=model_used, model_configured=model_configured,

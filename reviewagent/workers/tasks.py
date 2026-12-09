@@ -21,6 +21,7 @@ from rq import Queue, Retry
 from reviewagent.config import config
 from reviewagent.logging_setup import logger, setup_logging
 from reviewagent.review.manifest import manifest_for_active, verify_job
+from reviewagent.review.run_status import publish_run_status
 from reviewagent.telemetry.store import get_store
 from reviewagent.webhook.locks import locks
 
@@ -437,6 +438,46 @@ def _verify_job_manifest(
         raise
 
 
+def _publish_status_non_fatal(
+    *,
+    project_id: int,
+    mr_iid: int,
+    entries: list[dict[str, Any]],
+) -> None:
+    try:
+        publish_run_status(
+            project_id=project_id,
+            mr_iid=mr_iid,
+            entries=entries,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "run_status.non_fatal_wrapper project={} mr={}: {}",
+            project_id, mr_iid, exc,
+        )
+
+
+def _status_entry(command: str, result: Any) -> dict[str, Any]:
+    result = result if isinstance(result, dict) else {}
+    return {
+        "command": command,
+        "status": result.get("status") or "success",
+        "duration_ms": result.get("duration_ms"),
+        "run_id": result.get("run_id"),
+        "error": result.get("error") or result.get("reason"),
+    }
+
+
+def _failed_entry(command: str, exc: BaseException) -> dict[str, Any]:
+    return {
+        "command": command,
+        "status": "failed",
+        "duration_ms": getattr(exc, "duration_ms", None),
+        "run_id": getattr(exc, "run_id", None),
+        "error": str(exc),
+    }
+
+
 def _run_command(
     command: str,
     *,
@@ -530,11 +571,29 @@ def _run_locked(command: str, **kw: Any) -> dict[str, Any]:
             "cmd.lock_timeout command={} project={} mr={} — 拿不到 per-MR 锁, 放弃本次执行",
             command, project_id, mr_iid,
         )
+        _publish_status_non_fatal(
+            project_id=project_id,
+            mr_iid=mr_iid,
+            entries=[_failed_entry(command, RuntimeError("per-MR lock timeout"))],
+        )
         raise RuntimeError(
             f"per-MR lock timeout: command={command} project={project_id} mr={mr_iid}"
         )
     try:
-        return _run_command(command, **kw)
+        result = _run_command(command, **kw)
+        _publish_status_non_fatal(
+            project_id=project_id,
+            mr_iid=mr_iid,
+            entries=[_status_entry(command, result)],
+        )
+        return result
+    except Exception as exc:
+        _publish_status_non_fatal(
+            project_id=project_id,
+            mr_iid=mr_iid,
+            entries=[_failed_entry(command, exc)],
+        )
+        raise
     finally:
         try:
             lock.release()
@@ -655,7 +714,15 @@ def run_mr_chain(
     )
     # 链入口先校验指纹（先于取锁 / 孤儿清理）：错配时不做任何锁或 store 副作用。
     # `_run_command` 内部仍会再校验一次（防御纵深：直接调用路径同样受保护）。
-    _verify_job_manifest(**manifest_kwargs)
+    try:
+        _verify_job_manifest(**manifest_kwargs)
+    except Exception as exc:
+        _publish_status_non_fatal(
+            project_id=project_id,
+            mr_iid=mr_iid,
+            entries=[_failed_entry("chain", exc)],
+        )
+        raise
     lock = locks.get_lock(project_id, mr_iid)
     if not lock.acquire(blocking=True, blocking_timeout=_CHAIN_LOCK_BLOCKING_TIMEOUT):
         logger.warning(
@@ -672,6 +739,11 @@ def run_mr_chain(
             )
         except Exception as e:  # noqa: BLE001 - 标记失败不能挡住返回
             logger.warning("mark_lock_timeout_runs_for_mr failed (non-fatal): {}", e)
+        _publish_status_non_fatal(
+            project_id=project_id,
+            mr_iid=mr_iid,
+            entries=[_failed_entry("chain", RuntimeError("lock_timeout"))],
+        )
         return [{"command": "lock", "status": "failed", "error": "lock_timeout"}]
     try:
         # 进程外根治假 running: 拿到 per-MR 链锁 ⇒ 此刻该 MR 绝无存活 chain,
@@ -700,11 +772,21 @@ def run_mr_chain(
                     actor_username=actor_username,
                     **manifest_kwargs,
                 )
+                _publish_status_non_fatal(
+                    project_id=project_id,
+                    mr_iid=mr_iid,
+                    entries=[_status_entry(cmd, result)],
+                )
                 return [{"command": cmd, "status": "success", "result": result}]
             except Exception as e:
                 logger.error(
                     "chain.run_{} failed project={} mr={} err={}",
                     cmd, project_id, mr_iid, e,
+                )
+                _publish_status_non_fatal(
+                    project_id=project_id,
+                    mr_iid=mr_iid,
+                    entries=[_failed_entry(cmd, e)],
                 )
                 return [{"command": cmd, "status": "failed", "error": str(e)}]
 
@@ -712,6 +794,7 @@ def run_mr_chain(
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         results_map: dict[str, dict[str, Any]] = {}
+        status_entries_map: dict[str, dict[str, Any]] = {}
         with ThreadPoolExecutor(max_workers=len(commands)) as pool:
             futures = {
                 pool.submit(
@@ -731,6 +814,7 @@ def run_mr_chain(
                     results_map[cmd] = {
                         "command": cmd, "status": "success", "result": result,
                     }
+                    status_entries_map[cmd] = _status_entry(cmd, result)
                 except Exception as e:
                     logger.error(
                         "chain.run_{} failed project={} mr={} err={}",
@@ -739,9 +823,23 @@ def run_mr_chain(
                     results_map[cmd] = {
                         "command": cmd, "status": "failed", "error": str(e),
                     }
+                    status_entries_map[cmd] = _failed_entry(cmd, e)
 
         # 按原始命令顺序返回
-        return [results_map[cmd] for cmd in commands]
+        ordered_results = [results_map[cmd] for cmd in commands]
+        _publish_status_non_fatal(
+            project_id=project_id,
+            mr_iid=mr_iid,
+            entries=[status_entries_map[cmd] for cmd in commands],
+        )
+        return ordered_results
+    except Exception as exc:
+        _publish_status_non_fatal(
+            project_id=project_id,
+            mr_iid=mr_iid,
+            entries=[_failed_entry("chain", exc)],
+        )
+        raise
     finally:
         try:
             lock.release()
