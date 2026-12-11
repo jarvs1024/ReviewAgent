@@ -12,6 +12,7 @@ summary 渲染 / guardrail marker 抽取 / 指纹）迁出的活逻辑；门面
 """
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -433,6 +434,129 @@ def build_summary_v2(
     if skipped_other > 0:
         summary += f"\n\n> ⚠️ 另有 {skipped_other} 条因校验未通过未发布"
     return summary
+
+
+# ---------- 一键复制给 Agent ----------
+# 单行压缩 JSON 代码块: GitLab 复制按钮常驻, 且视觉上只占一行, 不刷屏.
+_AGENT_BLOCK_MAX_CHARS = 64_000
+_AGENT_CODE_LIMIT = 8_000
+_AGENT_RATIONALE_LIMIT = 2_000
+
+_AGENT_INSTRUCTIONS = (
+    "按 file + start_line 定位代码, 用 improved_code 替换 existing_code; "
+    "applicability=delete 表示删除该范围; applicability=text_only 表示无现成代码, "
+    "按 rationale 手工修改. 行号基于生成时的 HEAD, 若代码已变动请以 existing_code 重新定位. "
+    "修改完成后可回复 /adopt <note_id> [理由] 关闭对应建议."
+)
+
+
+def _longest_backtick_run(text: str) -> int:
+    return max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+
+
+def _agent_copy_payload(entry: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    norm = entry.get("normalised") or {}
+    raw = entry.get("raw") or {}
+    existing = (raw.get("existing_code") or "").strip("\n")
+    improved = (raw.get("improved_code") or norm.get("improved_code") or "").strip("\n")
+    rationale = str(norm.get("rationale") or raw.get("rationale") or "").strip()
+
+    try:
+        start_line = int(norm.get("new_line") or raw.get("start_line") or 0)
+    except (TypeError, ValueError):
+        start_line = 0
+    end_line = (
+        start_line + len(existing.splitlines()) - 1
+        if start_line and existing else start_line
+    )
+
+    keys = raw.get("rule_keys")
+    if isinstance(keys, str):
+        keys = [keys]
+    elif not isinstance(keys, list):
+        keys = []
+    rule_keys = [str(k) for k in keys if str(k).strip()]
+
+    truncated = False
+    if len(existing) > _AGENT_CODE_LIMIT:
+        existing = existing[:_AGENT_CODE_LIMIT] + "\n…(truncated)"
+        truncated = True
+    if len(improved) > _AGENT_CODE_LIMIT:
+        improved = improved[:_AGENT_CODE_LIMIT] + "\n…(truncated)"
+        truncated = True
+    if len(rationale) > _AGENT_RATIONALE_LIMIT:
+        rationale = rationale[:_AGENT_RATIONALE_LIMIT] + "…"
+        truncated = True
+
+    payload = {
+        "note_id": entry.get("note_id"),
+        "kind": entry.get("kind", "inline"),
+        "applicability": norm.get("applicability") or "",
+        "file": norm.get("file") or raw.get("file") or "",
+        "start_line": start_line,
+        "end_line": end_line,
+        "severity": str(norm.get("severity") or raw.get("severity") or "").upper(),
+        "label": norm.get("label") or raw.get("label") or "",
+        "header": norm.get("header") or raw.get("header") or "",
+        "rule_keys": rule_keys,
+        "rationale": rationale,
+        "existing_code": existing,
+        "improved_code": improved,
+    }
+    return payload, truncated
+
+
+def build_agent_copy_block(
+    inline_posted: list[dict[str, Any]],
+    *,
+    project_id: int,
+    mr_iid: int,
+    head_sha: str = "",
+) -> str:
+    """生成「一键复制给 Agent」单行 JSON 代码块; 无建议时返回空串."""
+    if not inline_posted:
+        return ""
+
+    items: list[dict[str, Any]] = []
+    truncated = False
+    for entry in inline_posted:
+        payload, entry_truncated = _agent_copy_payload(entry)
+        items.append(payload)
+        truncated = truncated or entry_truncated
+
+    doc: dict[str, Any] = {
+        "schema": "reviewagent.suggestions/v1",
+        "mr": {
+            "project_id": project_id,
+            "mr_iid": mr_iid,
+            "head_sha": (head_sha or "")[:12],
+        },
+        "count": len(items),
+        "truncated": truncated,
+        "instructions": _AGENT_INSTRUCTIONS,
+        "suggestions": items,
+    }
+
+    omitted = 0
+    while items:
+        text = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+        if len(text) <= _AGENT_BLOCK_MAX_CHARS:
+            break
+        items.pop()
+        omitted += 1
+        doc["suggestions"] = items
+        doc["count"] = len(items)
+    if omitted:
+        doc["omitted"] = omitted
+        doc["truncated"] = True
+    text = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
+
+    fence = "`" * max(3, _longest_backtick_run(text) + 1)
+    hint = (
+        "> 📋 **一键复制给 Agent**：点击下方代码块右上角的复制按钮，"
+        "整段复制给修复 agent 即可应用本轮建议。"
+    )
+    return f"{hint}\n\n{fence}json\n{text}\n{fence}"
 
 
 # 这些段落无法变成 inline suggestion (被截断 / 不在 diff 内), 但必须让 reviewer 看到.
@@ -902,6 +1026,13 @@ def publish(
         for _marker in _guardrail_markers:
             if _marker and _marker not in summary_md:
                 summary_md += f"\n\n{_marker}"
+        _copy_block = build_agent_copy_block(
+            inline_posted,
+            project_id=project_id, mr_iid=mr_iid,
+            head_sha=_publish_head_sha or "",
+        )
+        if _copy_block:
+            summary_md += f"\n\n{_copy_block}"
     if top_comment_id and summary_md:
         try:
             gitlab.update_mr_comment(
