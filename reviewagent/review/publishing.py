@@ -553,8 +553,8 @@ def build_agent_copy_block(
 
     fence = "`" * max(3, _longest_backtick_run(text) + 1)
     hint = (
-        "> 📋 **一键复制给 Agent**：点击下方代码块右上角的复制按钮，"
-        "整段复制给修复 agent 即可应用本轮建议。"
+        "> 📋 **一键复制给 Agent**：鼠标悬停在下方代码块上，右上角会出现复制图标；"
+        "点击后整段复制给修复 agent 即可应用本轮建议。"
     )
     return f"{hint}\n\n{fence}json\n{text}\n{fence}"
 
