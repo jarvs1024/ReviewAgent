@@ -31,6 +31,11 @@ from reviewagent.git.workspace import (
 )
 from reviewagent.gitlab.client import GitLabError, GitLabClient
 from reviewagent.logging_setup import logger
+from reviewagent.review.run_status import (
+    LEGACY_STATUS_STUB,
+    STATUS_HEADER as _LEGACY_STATUS_HEADER,
+    build_run_summary,
+)
 from reviewagent.llm import (
     OpencodeError,
     OpencodeOutputError,
@@ -244,7 +249,7 @@ class BaseCommand:
                 )
                 duration_ms = int((time.monotonic() - t0) * 1000)
                 _mark_finished(
-                    run_id, status="skipped",
+                    run_id, status="skipped", error=f"mr_state={mr_state}",
                     model_configured=model_configured,
                     prompt_tokens=0, completion_tokens=0,
                     llm_provider=provider_name,
@@ -267,7 +272,7 @@ class BaseCommand:
                 )
                 duration_ms = int((time.monotonic() - t0) * 1000)
                 _mark_finished(
-                    run_id, status="skipped",
+                    run_id, status="skipped", error=reason,
                     model_configured=model_configured,
                     prompt_tokens=0, completion_tokens=0,
                     llm_provider=provider_name,
@@ -578,6 +583,24 @@ def build_overview_body(
         lines.append("")
     lines.append(f"🆕 **最后新增 {inline_posted_count} 条**{meta_suffix}")
     lines.append("")
+
+    try:
+        from reviewagent.telemetry.store import get_store
+
+        runs = get_store().latest_runs_by_command(
+            project_id=project_id, mr_iid=mr_iid,
+        )
+        summary_lines = build_run_summary(
+            runs,
+            dashboard_url=config.weekly_dashboard_url or "",
+            mr_iid=mr_iid,
+        )
+        if summary_lines:
+            lines.extend(summary_lines)
+            lines.append("")
+    except Exception as e:  # noqa: BLE001 — 运行摘要失败不影响汇总表
+        logger.warning("build_overview_body.run_summary failed (non-fatal): {}", e)
+
     return "\n".join(lines)
 
 
@@ -588,6 +611,7 @@ def publish_overview(
     inline_posted_count: int = 0,
     head_sha: str = "",
     run_late_detect: bool = True,
+    pre_reconcile: bool = True,
     gitlab: GitLabClient | None = None,
     header: str = _OVERVIEW_HEADER_DEFAULT,
 ) -> int | str | None:
@@ -604,6 +628,9 @@ def publish_overview(
             improve.py 主流程传 True (build_overview 之前调一次保证数据最新);
             /adopt /dismiss / ui_apply 路径传 False (避免无谓网络开销, 它们的
             状态变化不会触发 late_detect 的命中).
+        pre_reconcile: 是否先扫 GitLab 已 resolved 的主题做 catch-up.
+            运行终态刷新 (publish_run_status) 传 False — 刚跑完的 run 不需要
+            再付一次全量扫描, 状态迁移路径保持默认 True.
         gitlab: GitLabClient 实例 (None 则新建)
         header: 锚点 header, 默认 "## 检视汇总"
 
@@ -646,23 +673,24 @@ def publish_overview(
     # 但 DB 还 open 的同步标 resolved, 再生成 overview body. 任何触发 publish_overview
     # 的事件 (push, /adopt, /dismiss, ui_apply, system_resolve_webhook) 都会自动
     # catch-up. silent helper 不会触发 publish_overview, 无递归风险.
-    try:
-        from reviewagent.commands.suggestion_actions import _scan_and_mark_resolved_silent
-        reconcile_result = _scan_and_mark_resolved_silent(
-            project_id=project_id, mr_iid=mr_iid,
-            actor_username="publish_overview_pre_reconcile",
-            adoption_source="publish_overview_reconcile",
-            reason="publish_overview pre-reconcile: 用户在 UI 点 ✓ 但无 webhook 触发",
-            validation_status="publish_overview_reconcile",
-        )
-        if reconcile_result.get("updated"):
-            logger.info(
-                "publish_overview.pre_reconcile updated={} note_ids={}",
-                reconcile_result["updated"],
-                [n[:8] for n in reconcile_result["note_ids"]],
+    if pre_reconcile:
+        try:
+            from reviewagent.commands.suggestion_actions import _scan_and_mark_resolved_silent
+            reconcile_result = _scan_and_mark_resolved_silent(
+                project_id=project_id, mr_iid=mr_iid,
+                actor_username="publish_overview_pre_reconcile",
+                adoption_source="publish_overview_reconcile",
+                reason="publish_overview pre-reconcile: 用户在 UI 点 ✓ 但无 webhook 触发",
+                validation_status="publish_overview_reconcile",
             )
-    except Exception as e:
-        logger.warning("publish_overview.pre_reconcile failed (non-fatal): {}", e)
+            if reconcile_result.get("updated"):
+                logger.info(
+                    "publish_overview.pre_reconcile updated={} note_ids={}",
+                    reconcile_result["updated"],
+                    [n[:8] for n in reconcile_result["note_ids"]],
+                )
+        except Exception as e:
+            logger.warning("publish_overview.pre_reconcile failed (non-fatal): {}", e)
 
     # 1. 可选: late detect (把误分类的 resolved+gitlab_resolve 翻回 applied)
     if run_late_detect and head_sha:
@@ -687,6 +715,26 @@ def publish_overview(
     except Exception as e:
         logger.warning("publish_overview.list_notes_failed (non-fatal): {}", e)
         notes = []
+
+    # 3.0. 存量迁移: 旧版「## 检视运行状态」独立评论改写成一行存根,
+    #      避免同一 MR 上长期并存两种运行状态评论.
+    for n in notes:
+        body_n = n.get("body") or ""
+        if not body_n.startswith(_LEGACY_STATUS_HEADER):
+            continue
+        try:
+            gitlab.update_mr_comment(
+                project_id, mr_iid, n["id"], LEGACY_STATUS_STUB,
+            )
+            logger.info(
+                "publish_overview.legacy_run_status_stubbed project={} mr={} note_id={}",
+                project_id, mr_iid, str(n["id"])[:12],
+            )
+        except Exception as e:  # noqa: BLE001 — 迁移失败不影响主评论
+            logger.warning(
+                "publish_overview.legacy_stub_failed (non-fatal) note_id={} err={}",
+                str(n["id"])[:12], e,
+            )
 
     for n in notes:
         body_n = n.get("body") or ""

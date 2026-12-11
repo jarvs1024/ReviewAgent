@@ -707,6 +707,23 @@ class Store:
             )
             return cur.lastrowid
 
+    def latest_runs_by_command(self, *, project_id: int, mr_iid: int) -> list[dict]:
+        """每命令取最新一条 run — 供「检视汇总」渲染最近一次运行摘要."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY command ORDER BY started_at DESC, id DESC
+                    ) AS _rn
+                    FROM review_runs
+                    WHERE project_id = ? AND mr_iid = ?
+                ) WHERE _rn = 1
+                """,
+                (project_id, mr_iid),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def finish_run(
         self,
         run_id: int,
