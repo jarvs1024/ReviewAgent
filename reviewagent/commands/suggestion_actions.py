@@ -351,6 +351,77 @@ def _target_region_changed(
     return _norm(target_lines_posted) != _norm(target_lines_current)
 
 
+# text_only 建议常把要改的位置写在正文里（如「第 25 行仍写…」），
+# 锚点却只能落在本次 diff 的某一行。校验时需要顺带检查正文引用的行号。
+_REFERENCED_LINE_RE = re.compile(
+    r"(?:第\s*(\d+)\s*(?:[-~—–至到]\s*(\d+)\s*)?行"
+    r"|(?:line|lines)\s*(\d+)(?:\s*[-~]\s*(\d+))?)",
+    re.IGNORECASE,
+)
+
+
+def _extract_referenced_line_ranges(text: str) -> list[tuple[int, int]]:
+    """从建议正文提取被引用的行号区段（去重，按出现顺序）。"""
+    if not text:
+        return []
+    ranges: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for match in _REFERENCED_LINE_RE.finditer(text):
+        groups = match.groups()
+        start_s = groups[0] or groups[2]
+        end_s = groups[1] or groups[3]
+        if not start_s:
+            continue
+        start = int(start_s)
+        end = int(end_s) if end_s else start
+        if start <= 0:
+            continue
+        if end < start:
+            start, end = end, start
+        if start <= 0:
+            continue
+        pair = (start, end)
+        if pair not in seen:
+            seen.add(pair)
+            ranges.append(pair)
+    return ranges
+
+
+def _referenced_lines_changed(
+    posted_content: str,
+    current_content: str,
+    text: str,
+) -> bool:
+    """正文引用的行号区段是否有任一处相对 posted 版本被修改。"""
+    if not posted_content or not current_content:
+        return False
+    posted_len = len(posted_content.splitlines())
+    for start, end in _extract_referenced_line_ranges(text):
+        if start > posted_len:
+            continue
+        end = min(end, posted_len)
+        if _target_region_changed(
+            posted_content, current_content,
+            line=start, line_end=end,
+        ):
+            return True
+    return False
+
+
+def _is_text_only_suggestion(sug: dict[str, Any]) -> bool:
+    return str(sug.get("applicability") or "").strip().lower() == "text_only"
+
+
+def _suggestion_reference_text(sug: dict[str, Any]) -> str:
+    return "\n".join(
+        part for part in (
+            str(sug.get("one_sentence_summary") or ""),
+            str(sug.get("header") or ""),
+        )
+        if part
+    )
+
+
 # Fallback: token-level 采纳判定. 当 strip 严格比对失败时使用.
 # 适用: 用户改了格式/空白, 或用了等效写法 (如 if x is None vs if not x),
 # 但引入的关键标识符仍在目标行附近出现. 这种"采纳"严格文本比对看不出来.
@@ -1012,6 +1083,17 @@ def process_adopt(
                 keywords=keywords,
             )
 
+    if not changed and _is_text_only_suggestion(sug):
+        changed = _referenced_lines_changed(
+            posted_content, current_content,
+            _suggestion_reference_text(sug),
+        )
+        if changed:
+            logger.info(
+                "/adopt text_only referenced lines changed project={} mr={} note={} file={} line={}",
+                project_id, mr_iid, suggestion_note_id, file_path, target_line,
+            )
+
     if not changed:
         reply = (
             f"未检测到这条建议对应位置（`{file_path}:{target_line}-{target_line_end}`）"
@@ -1405,7 +1487,10 @@ def auto_detect_applied(
         target_line = int(sug.get("target_line") or 0)
         target_line_end = int(sug.get("target_line_end") or target_line)
         existing_code = sug.get("existing_code") or ""
-        if not (note_id and file_path and target_line and existing_code):
+        _applicability = str(sug.get("applicability") or "").strip().lower()
+        _is_text_only = _applicability == "text_only"
+        text_only_allowed = _is_text_only and bool(_suggestion_reference_text(sug))
+        if not (note_id and file_path and target_line and (existing_code or text_only_allowed)):
             continue
 
         resolved = gl.is_discussion_resolved(project_id, mr_iid, note_id)
@@ -1448,7 +1533,7 @@ def auto_detect_applied(
         #     → 按旧语义视为删除型;
         #   text_only **不适用** —— 它的语义是「文字说明怎么改」, 没有可机检的落地形态,
         #     原代码消失 ≠ 用户按建议改完 (可能只是重构掉了), 误判 applied 会虚高采纳率.
-        _applicability = str(sug.get("applicability") or "").strip().lower()
+        #   text_only 改走正文引用行号校验（见下）.
         _delete_semantics = (
             _applicability == "delete"
             or (
@@ -1481,17 +1566,30 @@ def auto_detect_applied(
                         note_id[:8], file_path, target_line,
                     )
 
+        text_only_ref_changed = False
+        if _is_text_only and posted_content and current_content:
+            text_only_ref_changed = _referenced_lines_changed(
+                posted_content, current_content,
+                _suggestion_reference_text(sug),
+            )
+            if text_only_ref_changed:
+                logger.info(
+                    "auto_detect_applied text_only_line_ref note={} file={} line={}",
+                    note_id[:8], file_path, target_line,
+                )
+
         # unresolved discussion 只接受建议代码精确落地，避免把同位置的其它修改误算采纳。
-        # delete 型是例外: 它的落地形态就是「这段代码消失」, 由 delete_range 判定.
+        # delete 型是例外: 它的落地形态就是「这段代码消失」, 由 delete_range 判定;
+        # text_only 则是正文引用的行号区段被修改.
         if resolved is not True:
-            if not (exact_match or delete_range_confirmed):
+            if not (exact_match or delete_range_confirmed or text_only_ref_changed):
                 result["unchanged"] += 1
                 if resolved is None:
                     result["errors"] += 1
                 continue
             changed = True
         else:
-            changed = exact_match or delete_range_confirmed
+            changed = exact_match or delete_range_confirmed or text_only_ref_changed
 
         # resolved discussion: Batch1 收紧采纳口径.
         # 旧逻辑: exact_match=False 时, region_changed 单独即可算采纳 (太多假阳性).
@@ -1597,7 +1695,11 @@ def auto_detect_applied(
 
         adoption_source = "ui_apply" if resolved is True else "manual_change"
         # Batch1/4: 写证据等级 + Apply commit 短 SHA (审计用)
-        adoption_evidence = "exact_match" if exact_match else "strict_token"
+        adoption_evidence = (
+            "exact_match" if exact_match
+            else "text_only_line_ref" if text_only_ref_changed
+            else "strict_token"
+        )
         applied_commit_sha = _find_latest_apply_commit(
             _apply_commits, head_sha=head_sha,
         )

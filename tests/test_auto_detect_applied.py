@@ -88,6 +88,77 @@ def test_changed_target_lines_get_marked_applied(tmp_telemetry):
     gl.resolve_discussion.assert_called_once()
 
 
+def test_text_only_referenced_line_change_marks_applied(tmp_telemetry):
+    """text_only 建议正文引用第 2 行, 第 2 行被改(锚点第 3 行未动) → applied."""
+    from reviewagent.commands.suggestion_actions import auto_detect_applied
+    from reviewagent.telemetry.store import get_store
+
+    s = get_store()
+    s.record_suggestion(
+        project_id=34, mr_iid=200, note_id="note-text-1",
+        file_path="a.py", target_line=3, target_line_end=3,
+        existing_code="", improved_code="",
+        header="文档同步", label="enhancement",
+        one_sentence_summary="第 2 行注释仍写旧描述，建议同步更新。",
+        fingerprint="fp-text-1", cohort_key="c-text-1",
+        severity_source="rule", head_sha="abc123",
+        applicability="text_only",
+    )
+
+    gl = MagicMock()
+    gl.is_discussion_resolved.return_value = False
+    posted = "def foo():\n    # old doc\n    return 1\n"
+    current = "def foo():\n    # new doc\n    return 1\n"
+    gl.get_file_at_sha.side_effect = [current, posted]
+
+    with patch("reviewagent.commands.suggestion_actions.GitLabClient", return_value=gl), \
+         patch("reviewagent.commands.suggestion_actions.get_store", return_value=s):
+        result = auto_detect_applied(
+            project_id=34, mr_iid=200, head_sha="newhead",
+            actor_username="root",
+        )
+
+    assert result["applied"] == 1, f"expected 1 applied, got {result}"
+    sug = s.get_suggestion_by_note_id("note-text-1")
+    assert sug["state"] == "applied"
+    assert sug["adoption_evidence"] == "text_only_line_ref"
+    gl.resolve_discussion.assert_called_once()
+
+
+def test_text_only_referenced_line_unchanged_stays_open(tmp_telemetry):
+    """text_only 建议正文引用行未改 → 保持 open."""
+    from reviewagent.commands.suggestion_actions import auto_detect_applied
+    from reviewagent.telemetry.store import get_store
+
+    s = get_store()
+    s.record_suggestion(
+        project_id=34, mr_iid=200, note_id="note-text-2",
+        file_path="a.py", target_line=3, target_line_end=3,
+        existing_code="", improved_code="",
+        header="文档同步", label="enhancement",
+        one_sentence_summary="第 2 行注释仍写旧描述，建议同步更新。",
+        fingerprint="fp-text-2", cohort_key="c-text-2",
+        severity_source="rule", head_sha="abc123",
+        applicability="text_only",
+    )
+
+    gl = MagicMock()
+    gl.is_discussion_resolved.return_value = False
+    posted = "def foo():\n    # old doc\n    return 1\n"
+    current = "def foo():\n    # old doc\n    return 1\n# trailing\n"
+    gl.get_file_at_sha.side_effect = [current, posted]
+
+    with patch("reviewagent.commands.suggestion_actions.GitLabClient", return_value=gl), \
+         patch("reviewagent.commands.suggestion_actions.get_store", return_value=s):
+        result = auto_detect_applied(
+            project_id=34, mr_iid=200, head_sha="newhead",
+            actor_username="root",
+        )
+
+    assert result["applied"] == 0
+    assert s.get_suggestion_by_note_id("note-text-2")["state"] == "open"
+
+
 def test_region_changed_only_stays_resolved(tmp_telemetry):
     """Batch1: region_changed 单独不再算采纳 — MR 249 误分类修复.
 

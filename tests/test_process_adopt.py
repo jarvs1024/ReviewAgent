@@ -143,6 +143,85 @@ def test_adopt_rejects_unchanged_target_lines(tmp_telemetry):
     assert result["validation"] == "target-unchanged"
 
 
+def test_adopt_text_only_accepts_referenced_line_change(tmp_telemetry):
+    """text_only 建议正文引用第 2 行, 用户改第 2 行(锚点第 3 行未动) → 通过."""
+    from reviewagent.commands.suggestion_actions import process_adopt
+
+    s = _get_store()
+    s.record_suggestion(
+        project_id=34, mr_iid=263, note_id="text-1",
+        file_path="a.py", target_line=3, target_line_end=3,
+        existing_code="", improved_code="",
+        header="文档同步", label="enhancement",
+        one_sentence_summary="第 2 行注释仍写旧描述，建议同步更新。",
+        fingerprint="fp-text-1", cohort_key="ct-1",
+        severity="medium", severity_source="rule", head_sha="oldhead",
+        applicability="text_only",
+    )
+
+    gl = MagicMock()
+    gl.get_mr_diff_refs.return_value = {"head_sha": "newhead"}
+    gl.get_file_at_sha.side_effect = [
+        "def foo():\n    # old doc\n    return 1\n",
+        "def foo():\n    # new doc\n    return 1\n",
+    ]
+    gl.resolve_discussion.return_value = True
+    gl.reply_to_discussion.return_value = 99999
+    gl.list_mr_notes.return_value = []
+    gl.post_mr_comment.return_value = 99999
+
+    with patch("reviewagent.commands.suggestion_actions.GitLabClient", return_value=gl), \
+         patch("reviewagent.commands._common.GitLabClient", return_value=gl), \
+         patch("reviewagent.commands.suggestion_actions.get_store", return_value=s), \
+         patch("reviewagent.commands.suggestion_actions._maybe_enqueue_reimprove", return_value=None):
+        result = process_adopt(
+            project_id=34, mr_iid=263,
+            suggestion_note_id="text-1",
+            actor_username="root", reason="改了注释",
+        )
+
+    assert result["action"] == "adopted"
+    assert s.get_suggestion_by_note_id("text-1")["state"] == "applied"
+
+
+def test_adopt_text_only_rejects_when_referenced_line_unchanged(tmp_telemetry):
+    """text_only 建议锚点和正文引用行都未改 → target-unchanged."""
+    from reviewagent.commands.suggestion_actions import process_adopt
+
+    s = _get_store()
+    s.record_suggestion(
+        project_id=34, mr_iid=263, note_id="text-2",
+        file_path="a.py", target_line=3, target_line_end=3,
+        existing_code="", improved_code="",
+        header="文档同步", label="enhancement",
+        one_sentence_summary="第 2 行注释仍写旧描述，建议同步更新。",
+        fingerprint="fp-text-2", cohort_key="ct-2",
+        severity="medium", severity_source="rule", head_sha="oldhead",
+        applicability="text_only",
+    )
+
+    gl = MagicMock()
+    gl.get_mr_diff_refs.return_value = {"head_sha": "newhead"}
+    gl.get_file_at_sha.side_effect = [
+        "def foo():\n    # old doc\n    return 1\n",
+        "def foo():\n    # old doc\n    return 1\n# trailing\n",
+    ]
+    gl.reply_to_discussion.return_value = 99999
+
+    with patch("reviewagent.commands.suggestion_actions.GitLabClient", return_value=gl), \
+         patch("reviewagent.commands._common.GitLabClient", return_value=gl), \
+         patch("reviewagent.commands.suggestion_actions.get_store", return_value=s), \
+         patch("reviewagent.commands.suggestion_actions._maybe_enqueue_reimprove", return_value=None):
+        result = process_adopt(
+            project_id=34, mr_iid=263,
+            suggestion_note_id="text-2",
+            actor_username="root", reason="x",
+        )
+
+    assert result["action"] == "adopt-validation-failed"
+    assert result["validation"] == "target-unchanged"
+
+
 def test_adopt_skips_already_applied_with_reply(tmp_telemetry):
     """已 applied 的 suggestion, /adopt → skip + reply 反馈 (不覆盖状态)."""
     from reviewagent.commands.suggestion_actions import process_adopt
