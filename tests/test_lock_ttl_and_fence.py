@@ -174,9 +174,16 @@ def test_chain_lock_default_ttl(fake_redis) -> None:
     assert lock.acquire(blocking=False) is True
     key = f"reviewagent:lock:{34}:{211}"
     ttl = fake_redis.ttl(key)
-    # 链锁 TTL 应该是 30 分钟
     assert ttl > 0
     assert ttl <= _CHAIN_LOCK_TTL_SECONDS
+
+
+def test_chain_lock_ttl_covers_chain_job_timeout() -> None:
+    """锁 TTL 必须比链任务 RQ job_timeout 长, 否则长任务中途锁过期会并发 (MR 1319)."""
+    from reviewagent.config import config as cfg
+
+    job_timeout = cfg.rq_worker_timeout + 300 + 600  # tasks.enqueue_mr_chain
+    assert _CHAIN_LOCK_TTL_SECONDS >= job_timeout + 60
 
 
 def test_host_pid_token_unique() -> None:

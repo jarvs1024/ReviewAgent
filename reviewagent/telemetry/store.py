@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS review_runs (
     command             TEXT NOT NULL,
     triggered_by        TEXT NOT NULL,
     actor_username      TEXT,
+    job_id              TEXT,          -- RQ job id, 用于把 run 精确归属到任务
     started_at          TIMESTAMP NOT NULL,
     finished_at         TIMESTAMP,
     status              TEXT NOT NULL,
@@ -296,6 +297,8 @@ class Store:
                 # E8: model 一列历史上塞了两种语义 (配置 id vs provider 回报名),
                 # 拆成 model(实际生效) + model_configured(请求时配置 id).
                 "model_configured": "ALTER TABLE review_runs ADD COLUMN model_configured TEXT",
+                # 2026-12-14 (MR 1319): run 归属到 RQ job, 供 lock_timeout 精确收尾.
+                "job_id": "ALTER TABLE review_runs ADD COLUMN job_id TEXT",
             }.items():
                 if column not in run_columns:
                     conn.execute(sql)
@@ -697,12 +700,13 @@ class Store:
                 """
                 INSERT INTO review_runs (
                     project_id, mr_iid, command, triggered_by, actor_username,
-                    started_at, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    job_id, started_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run.project_id, run.mr_iid, run.command, run.triggered_by,
-                    run.actor_username, _fmt_dt(run.started_at), run.status,
+                    run.actor_username, run.job_id,
+                    _fmt_dt(run.started_at), run.status,
                 ),
             )
             return cur.lastrowid
@@ -905,38 +909,38 @@ class Store:
 
     def mark_lock_timeout_runs_for_mr(
         self, *, project_id: int, mr_iid: int, wait_seconds: int,
+        job_id: str | None = None,
     ) -> int:
-        """把该 MR 因**抢锁超时**而放弃的 running 记录标成 skipped.
+        """把**本 job** 因抢锁超时而放弃的 running 记录标成 skipped.
 
-        ⚠️ 2026-11-24 (MR 1291): 同一 MR 起了两个 chain job, 后一个等锁
-           超时后直接 return, 把自己的 running 记录**留在库里** → 下一次拿到
-           锁的 chain 调 sweep 时把它当成"work-horse 被杀"的孤儿标 failed.
-           实际上前一个 work-horse 好好跑完了 (还发布了建议) —— 错误信息误导.
-
-           这里在放弃时**主动**收尾: status=skipped + 明确的 error,
-           不再让 sweep 把它当孤儿.
-
-           ⚠️ 只能标**本 MR** 的 running —— 但此刻前一个 chain 还活着, 它的
-              running 记录也会被一起标掉! 所以要先排除**早于本次入队**的记录
-              (用 started_at 判断: 本次 chain 的记录是最新启动的).
-              → 实现: 只处理 started_at 等于/晚于本次 job 启动时间的记录里
-                **最新**的那条, 且其 command 与本次一致.
+        ⚠️ 2026-12-14 (MR 1319): 等锁超时的 chain 在拿到锁之前**不会创建任何
+           run 记录** (emit_run_started 在 BaseCommand.run 内, 而命令在拿锁后
+           才执行). 旧实现按"该 MR 最新一条 running"标记, 实际标掉的是**持锁链
+           正在跑**的记录 → 看板出现假 skipped; 真实任务随后被 RQ 超时杀掉,
+           状态彻底失真. 现按 review_runs.job_id 精确归属:
+           - 只标 job_id 与本次任务一致的行;
+           - 未提供 job_id (脚本/直调) 时不做任何标记 —— 宁可留给 finish/sweep,
+             也不再误标其他任务.
 
         Returns: 处理的记录数.
         """
+        if not job_id:
+            logger.info(
+                "mark_lock_timeout_runs_for_mr: no job_id, skip project={} mr={}",
+                project_id, mr_iid,
+            )
+            return 0
         now_iso = _fmt_dt(_utcnow())
         handled = 0
         with self._conn() as conn:
-            # ⚠️ 只取**最新一条** running —— 更早的是前一个 chain 的存活记录,
-            #    不能碰 (那个 work-horse 还活着).
             rows = conn.execute(
                 """
                 SELECT id, started_at FROM review_runs
                 WHERE project_id = ? AND mr_iid = ? AND status = 'running'
+                  AND job_id = ?
                 ORDER BY started_at DESC, id DESC
-                LIMIT 1
                 """,
-                (project_id, mr_iid),
+                (project_id, mr_iid, job_id),
             ).fetchall()
             for r in rows:
                 dur = 0
@@ -966,8 +970,8 @@ class Store:
                 handled += 1
         if handled:
             logger.warning(
-                "mark_lock_timeout_runs_for_mr: marked %d run(s) as skipped "
-                "(lock_timeout) project=%s mr=%s",
+                "mark_lock_timeout_runs_for_mr: marked {} run(s) as skipped "
+                "(lock_timeout) project={} mr={}",
                 handled, project_id, mr_iid,
             )
         return handled

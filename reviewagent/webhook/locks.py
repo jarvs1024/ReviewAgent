@@ -24,10 +24,12 @@ from reviewagent.logging_setup import logger
 # 又不会无限增长 Redis 内存. MR 长期 merged 后这条也无所谓了.
 _DIFF_HEAD_TTL_SECONDS = 24 * 3600
 
-# chain lock 默认 TTL (Redis SET EX): 30 分钟. 超过这个时间未 release
-# 说明 worker 卡死 / SIGKILL, Redis 自动释放, 不影响下一个 worker 接力.
-# 跟 rq 任务超时 (默认 10 分钟) 留 3x 安全余量.
-_CHAIN_LOCK_TTL_SECONDS = 1800
+# chain lock 默认 TTL (Redis SET EX): 必须覆盖链任务的 RQ job_timeout
+# (tasks.enqueue_mr_chain = rq_worker_timeout + 300s buffer + 600s 等锁余量),
+# 再留 60s 释放余量. 锁先于任务过期会让后来的链并发进入同一 MR
+# (2026-12-14 MR 1319: 首轮 improve 跑了 32 分钟, 锁 30 分钟到期后
+#  1 秒内第二条链就抢到了锁, 造成重叠检视 + 误标 skipped).
+_CHAIN_LOCK_TTL_SECONDS = config.rq_worker_timeout + 300 + 600 + 60
 
 
 def _get_metric():

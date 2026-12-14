@@ -50,6 +50,17 @@ from reviewagent.telemetry import events
 from reviewagent.telemetry.models import MRRecord, ReviewRun
 
 
+def _current_rq_job_id() -> str | None:
+    """当前 RQ job id — 非 worker 环境 (脚本/测试直调) 返回 None."""
+    try:
+        from rq import get_current_job
+
+        job = get_current_job()
+        return job.id if job else None
+    except Exception:  # noqa: BLE001 — rq 不可用不能影响检视
+        return None
+
+
 def _split_diff_by_text(diff_text: str) -> dict[str, str]:
     """按文件拆分 unified diff. 返回 {file_path: diff_text}.
 
@@ -198,6 +209,7 @@ class BaseCommand:
             command=self.COMMAND_NAME,
             triggered_by=self.triggered_by,
             actor_username=self.actor_username,
+            job_id=_current_rq_job_id(),
         )
         run_id = events.emit_run_started(run)
         t0 = time.monotonic()

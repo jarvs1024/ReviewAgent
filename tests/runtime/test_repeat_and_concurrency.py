@@ -620,7 +620,7 @@ def test_chain_lock_timeout_marks_own_run_as_skipped(telemetry, monkeypatch):
 
     from reviewagent.telemetry.models import ReviewRun
 
-    # 造一条 running 记录 (模拟本次 chain 已经建了 run)
+    # 造一条 running 记录 (模拟本次 chain 已经建了 run, 归属 job-waiter)
     run_id = telemetry.insert_run(
         ReviewRun(
             project_id=34,
@@ -630,6 +630,7 @@ def test_chain_lock_timeout_marks_own_run_as_skipped(telemetry, monkeypatch):
             actor_username="alice",
             started_at=datetime.now(UTC),
             status="running",
+            job_id="job-waiter",
         )
     )
 
@@ -648,6 +649,10 @@ def test_chain_lock_timeout_marks_own_run_as_skipped(telemetry, monkeypatch):
 
     monkeypatch.setattr(tasks, "locks", _LockManager())
     monkeypatch.setattr(tasks, "_verify_job_manifest", lambda **_kwargs: None)
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(tasks, "get_current_job", lambda: SimpleNamespace(id="job-waiter"))
 
     result = tasks.run_mr_chain(
         commands=["improve"],
@@ -676,9 +681,9 @@ def test_chain_lock_timeout_marks_own_run_as_skipped(telemetry, monkeypatch):
     assert row["finished_at"], "应有 finished_at"
 
 def test_mark_lock_timeout_does_not_touch_older_running_run(telemetry):
-    """⚠️ 前一个 chain 还活着 → 它的 running 记录不能被标掉.
+    """⚠️ 持锁链的 running 记录不能被等锁超时的任务标掉 (MR 1319 回归).
 
-    store 只处理**最新一条** running —— 更早的是存活 chain 的记录.
+    标记按 job_id 精确归属: 只动本 job 的 run.
     """
     from datetime import UTC, datetime, timedelta
 
@@ -690,6 +695,7 @@ def test_mark_lock_timeout_does_not_touch_older_running_run(telemetry):
             project_id=34, mr_iid=7, command="improve",
             triggered_by="webhook", actor_username="alice",
             started_at=now - timedelta(minutes=30), status="running",
+            job_id="job-holder",
         )
     )
     new_id = telemetry.insert_run(
@@ -697,11 +703,12 @@ def test_mark_lock_timeout_does_not_touch_older_running_run(telemetry):
             project_id=34, mr_iid=7, command="improve",
             triggered_by="webhook", actor_username="alice",
             started_at=now, status="running",
+            job_id="job-waiter",
         )
     )
 
     n = telemetry.mark_lock_timeout_runs_for_mr(
-        project_id=34, mr_iid=7, wait_seconds=300
+        project_id=34, mr_iid=7, wait_seconds=300, job_id="job-waiter",
     )
     assert n == 1
 
@@ -718,6 +725,43 @@ def test_mark_lock_timeout_does_not_touch_older_running_run(telemetry):
     assert new["status"] == "skipped"
     assert "lock_timeout" in (new["error"] or "")
 
+def test_mark_lock_timeout_leaves_other_jobs_running_record_untouched(telemetry):
+    """MR 1319 回归: 等锁超时的 job 没有自己的 run → 不得标记任何记录.
+
+    持锁链的 run 必须保持 running, 由它自己 finish (或被杀后由 sweep 标 failed).
+    """
+    from datetime import UTC, datetime
+
+    from reviewagent.telemetry.models import ReviewRun
+
+    run_id = telemetry.insert_run(
+        ReviewRun(
+            project_id=34, mr_iid=7, command="improve",
+            triggered_by="webhook", actor_username="alice",
+            started_at=datetime.now(UTC), status="running",
+            job_id="job-holder",
+        )
+    )
+
+    assert telemetry.mark_lock_timeout_runs_for_mr(
+        project_id=34, mr_iid=7, wait_seconds=300, job_id="job-waiter",
+    ) == 0
+    # 未提供 job_id (直调场景) 也不得动任何记录
+    assert telemetry.mark_lock_timeout_runs_for_mr(
+        project_id=34, mr_iid=7, wait_seconds=300,
+    ) == 0
+
+    import sqlite3
+
+    with sqlite3.connect(str(telemetry.path)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT status FROM review_runs WHERE id = ?", (run_id,),
+        ).fetchone()
+
+    assert row["status"] == "running"
+
+
 def test_sweep_no_longer_catches_lock_timeout_records(telemetry):
     """回归锁: 主动标记后, sweep 不该再把它当孤儿标 failed."""
     from datetime import UTC, datetime
@@ -729,10 +773,13 @@ def test_sweep_no_longer_catches_lock_timeout_records(telemetry):
             project_id=34, mr_iid=7, command="improve",
             triggered_by="webhook", actor_username="alice",
             started_at=datetime.now(UTC), status="running",
+            job_id="job-self",
         )
     )
     # 先主动标记 (lock_timeout 路径)
-    telemetry.mark_lock_timeout_runs_for_mr(project_id=34, mr_iid=7, wait_seconds=300)
+    telemetry.mark_lock_timeout_runs_for_mr(
+        project_id=34, mr_iid=7, wait_seconds=300, job_id="job-self",
+    )
     # 再 sweep —— 不该再动它
     swept = telemetry.sweep_orphaned_runs_for_mr(project_id=34, mr_iid=7)
     assert swept == 0

@@ -70,6 +70,7 @@ class ReviewRun:
     total_tokens: int = 0
     cost_credits: float = 0.0     # 真实成本信号 (qodercli total_credits); token 不可得时的可信计量
     duration_ms: int = 0
+    job_id: str | None = None     # RQ job id; 直接调用 (脚本/测试) 时为 None
 
 
 def _parse_dt(s: str | None) -> datetime | None:

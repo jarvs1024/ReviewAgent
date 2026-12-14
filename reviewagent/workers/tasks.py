@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Any
 
 import redis
-from rq import Queue, Retry
+from rq import Queue, Retry, get_current_job
 
 from reviewagent.config import config
 from reviewagent.logging_setup import logger, setup_logging
@@ -729,13 +729,16 @@ def run_mr_chain(
             "chain.lock_timeout project={} mr={} — 释放锁失败/超时, 放弃本次 chain",
             project_id, mr_iid,
         )
-        # ⚠️ 2026-11-24: 主动收尾自己那条 running 记录 —— 否则它会留在库里,
-        #    被下一个拿到锁的 chain 的 sweep 当成"work-horse 被杀"的孤儿,
-        #    标成 failed (误导: 那个 work-horse 其实活着跑完了).
+        # ⚠️ 2026-12-14 (MR 1319): 只收尾**本 job 自己**的 run 记录.
+        #    等锁超时的 chain 在拿锁前没有 run 记录, 旧实现按"最新 running"标记
+        #    实际踩的是持锁链正在跑的记录 → 看板假 skipped. 现按 job_id 精确归属;
+        #    直调 (无 rq 上下文) 时 job_id=None, 该函数不做任何标记.
         try:
+            _job = get_current_job()
             get_store().mark_lock_timeout_runs_for_mr(
                 project_id=project_id, mr_iid=mr_iid,
                 wait_seconds=_CHAIN_LOCK_BLOCKING_TIMEOUT,
+                job_id=_job.id if _job else None,
             )
         except Exception as e:  # noqa: BLE001 - 标记失败不能挡住返回
             logger.warning("mark_lock_timeout_runs_for_mr failed (non-fatal): {}", e)
