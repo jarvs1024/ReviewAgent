@@ -6,8 +6,11 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +33,33 @@ _DEFAULT_DYNAMIC_TIMEOUT_S = 35.0
 def worker_count(groups: list[list[str]], cfg: Any) -> int:
     """并行 worker 数 = min(分组数, improve_parallel_workers)."""
     return min(len(groups), cfg.improve_parallel_workers)
+
+
+def _group_hash(group: list[str]) -> str:
+    payload = "\n".join(sorted(group))
+    return hashlib.sha1(payload.encode("utf-8", "replace")).hexdigest()
+
+
+def _checkpoint_context_fingerprint(
+    group: list[str], planned: Plan, ctx: RunContext, callbacks: Callbacks,
+) -> str:
+    """分片断点的上下文指纹: 文件 blob + 策略 + profile/ruleset 指纹任一变化即失效."""
+    blobs: dict[str, str] = {}
+    for fp in group:
+        try:
+            blobs[fp] = callbacks.blob_sha(fp, ctx.ws) or ""
+        except Exception:  # noqa: BLE001 - blob 不可得按空值处理
+            blobs[fp] = ""
+    payload = json.dumps(
+        {
+            "blobs": blobs,
+            "strategies": {fp: planned.strategies.get(fp, "") for fp in group},
+            "profile": getattr(ctx.profile, "fingerprint", "") or "",
+            "ruleset": getattr(ctx.rule_set, "fingerprint", "") or "",
+        },
+        sort_keys=True, ensure_ascii=False,
+    )
+    return hashlib.sha1(payload.encode("utf-8", "replace")).hexdigest()
 
 
 @dataclass
@@ -70,6 +100,7 @@ class RunContext:
     callbacks: Callbacks
     overflow_files: list[str] | None = None
     review_mode: str = "business"
+    review_deadline: float | None = None
 
 
 def _empty_summary(test_skipped: tuple[str, ...]) -> dict[str, Any]:
@@ -358,8 +389,15 @@ def run(ctx: RunContext) -> dict[str, Any]:
         ctx.project_id, ctx.mr_iid, len(files_llm), len(files_reuse), len(groups), workers,
     )
 
+    run_started = time.monotonic()
+    review_deadline = getattr(ctx, "review_deadline", None)
+    max_seconds = int(getattr(ctx.cfg, "review_max_seconds", 0) or 0)
+    if review_deadline is None and max_seconds > 0:
+        review_deadline = run_started + max_seconds
+
     chunk_results: list[dict[str, Any]] = []
     failed_chunks: list[tuple[str, BaseException]] = []
+    timed_out_groups: list[list[str]] = []
     # 失败的 chunk 不能写 reviewed_file_state：否则下一轮增量会按"已检视 0 条"
     # 复用，一次 LLM 抖动就会让该文件永久跳过检视.
     reviewed_ok: set[str] = set(files_reuse)
@@ -367,60 +405,165 @@ def run(ctx: RunContext) -> dict[str, Any]:
     total_completion_tokens = 0
     total_cost_credits = 0.0
     last_model = ""
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {}
-        for group in groups:
-            if len(group) == 1:
-                fp = group[0]
-                prompt = callbacks.build_chunk_prompt(
-                    fp, diff_by_file.get(fp, ""), line_map.get(fp, set()), ctx.ws,
-                    cross_file_refs=cross_file_refs_by_file.get(fp, []),
-                    strategy=planned.strategies.get(fp, "full"),
-                    prior_issues=prior_issues_by_file.get(fp),
-                    cross_file_enabled=cross_file_enabled,
+
+    checkpoint_store = None
+    checkpoints: dict[str, dict[str, Any]] = {}
+    if publish_head_sha and groups:
+        try:
+            from reviewagent.telemetry.store import get_store
+
+            _cs = get_store()
+            checkpoint_store = _cs
+            getter = getattr(_cs, "get_improve_checkpoints", None)
+            if getter is not None:
+                checkpoints = getter(
+                    project_id=ctx.project_id, mr_iid=ctx.mr_iid,
+                    head_sha=publish_head_sha,
+                ) or {}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("improve.checkpoint_load_failed (non-fatal): {}", e)
+            checkpoints = {}
+
+    def _group_label(group: list[str]) -> str:
+        return group[0] if len(group) == 1 else f"batch({len(group)}f)"
+
+    def _try_reuse_checkpoint(group: list[str]) -> bool:
+        nonlocal total_prompt_tokens, total_completion_tokens
+        nonlocal total_cost_credits, last_model
+        if not checkpoints:
+            return False
+        chk = checkpoints.get(_group_hash(group))
+        if not chk:
+            return False
+        ctx_fp = _checkpoint_context_fingerprint(group, planned, ctx, callbacks)
+        if chk.get("context_fingerprint") != ctx_fp:
+            return False
+        data = chk.get("result")
+        if not isinstance(data, dict):
+            return False
+        chunk_results.append(data)
+        reviewed_ok.update(group)
+        total_prompt_tokens += int(chk.get("prompt_tokens") or 0)
+        total_completion_tokens += int(chk.get("completion_tokens") or 0)
+        total_cost_credits += float(chk.get("cost_credits") or 0.0)
+        if chk.get("model"):
+            last_model = str(chk["model"])
+        logger.info(
+            "improve.chunk_checkpoint_reuse project={} mr={} file={}",
+            ctx.project_id, ctx.mr_iid, _group_label(group),
+        )
+        return True
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending_groups = list(groups)
+    futures: dict[Any, list[str]] = {}
+
+    def _submit_group(group: list[str]) -> None:
+        label = _group_label(group)
+        if len(group) == 1:
+            fp = group[0]
+            prompt = callbacks.build_chunk_prompt(
+                fp, diff_by_file.get(fp, ""), line_map.get(fp, set()), ctx.ws,
+                cross_file_refs=cross_file_refs_by_file.get(fp, []),
+                strategy=planned.strategies.get(fp, "full"),
+                prior_issues=prior_issues_by_file.get(fp),
+                cross_file_enabled=cross_file_enabled,
+            )
+            fut = pool.submit(callbacks.call_chunk, prompt, ctx.ws, fp)
+        else:
+            prompt = callbacks.build_batch_prompt(
+                group, diff_by_file, line_map, ctx.ws,
+                cross_file_refs_by_file, planned.strategies, prior_issues_by_file,
+                cross_file_enabled=cross_file_enabled,
+            )
+            fut = pool.submit(callbacks.call_chunk, prompt, ctx.ws, label)
+        futures[fut] = group
+
+    def _fill_workers() -> None:
+        while pending_groups and len(futures) < workers:
+            if review_deadline is not None and time.monotonic() >= review_deadline:
+                break
+            group = pending_groups.pop(0)
+            if _try_reuse_checkpoint(group):
+                continue
+            _submit_group(group)
+
+    try:
+        _fill_workers()
+        while futures:
+            if review_deadline is not None:
+                remaining = review_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                done, _ = wait(
+                    list(futures), timeout=remaining, return_when=FIRST_COMPLETED,
                 )
-                fut = pool.submit(callbacks.call_chunk, prompt, ctx.ws, fp)
+                if not done:
+                    break
             else:
-                prompt = callbacks.build_batch_prompt(
-                    group, diff_by_file, line_map, ctx.ws,
-                    cross_file_refs_by_file, planned.strategies, prior_issues_by_file,
-                    cross_file_enabled=cross_file_enabled,
-                )
-                fut = pool.submit(callbacks.call_chunk, prompt, ctx.ws, f"batch({len(group)}f)")
-            futures[fut] = group
-        for fut in as_completed(futures):
-            group = futures[fut]
-            label = group[0] if len(group) == 1 else f"batch({len(group)}f)"
-            try:
-                oc_result = fut.result()
-                data = oc_result.data
-                # V10: 批次防御 — 丢弃 file 不在组内的 suggestions (防归属混淆)
-                if len(group) > 1 and isinstance(data, dict):
-                    gs = set(group)
-                    suggs = data.get("suggestions") or []
-                    valid = [s for s in suggs if isinstance(s, dict) and s.get("file") in gs]
-                    dropped = len(suggs) - len(valid)
-                    if dropped:
-                        logger.warning(
-                            "improve.batch_dropped project={} mr={} group={} dropped={} (file 字段不在组内)",
-                            ctx.project_id, ctx.mr_iid, label, dropped,
+                done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
+            for fut in done:
+                group = futures.pop(fut)
+                label = _group_label(group)
+                try:
+                    oc_result = fut.result()
+                    data = oc_result.data
+                    # V10: 批次防御 — 丢弃 file 不在组内的 suggestions (防归属混淆)
+                    if len(group) > 1 and isinstance(data, dict):
+                        gs = set(group)
+                        suggs = data.get("suggestions") or []
+                        valid = [s for s in suggs if isinstance(s, dict) and s.get("file") in gs]
+                        dropped = len(suggs) - len(valid)
+                        if dropped:
+                            logger.warning(
+                                "improve.batch_dropped project={} mr={} group={} dropped={} (file 字段不在组内)",
+                                ctx.project_id, ctx.mr_iid, label, dropped,
+                            )
+                        data["suggestions"] = valid
+                    chunk_results.append(data)
+                    reviewed_ok.update(group)
+                    total_prompt_tokens += oc_result.prompt_tokens
+                    total_completion_tokens += oc_result.completion_tokens
+                    total_cost_credits += oc_result.cost_credits
+                    if oc_result.model:
+                        last_model = oc_result.model
+                    try:
+                        _upsert = getattr(
+                            checkpoint_store, "upsert_improve_checkpoint", None,
                         )
-                    data["suggestions"] = valid
-                chunk_results.append(data)
-                reviewed_ok.update(group)
-                total_prompt_tokens += oc_result.prompt_tokens
-                total_completion_tokens += oc_result.completion_tokens
-                total_cost_credits += oc_result.cost_credits
-                if oc_result.model:
-                    last_model = oc_result.model
-            except Exception as e:
-                logger.error(
-                    "improve.chunk_failed project={} mr={} file={} err={}",
-                    ctx.project_id, ctx.mr_iid, label, e,
-                )
-                failed_chunks.append((label, e))
-                # 单个 chunk 失败不影响其他 (batch 失败 = 全组空结果, 不拆分重试)
-                chunk_results.append({"summary_md": "", "suggestions": []})
+                        if _upsert is not None and publish_head_sha:
+                            _upsert(
+                                project_id=ctx.project_id,
+                                mr_iid=ctx.mr_iid,
+                                head_sha=publish_head_sha,
+                                group_hash=_group_hash(group),
+                                files=list(group),
+                                context_fingerprint=_checkpoint_context_fingerprint(
+                                    group, planned, ctx, callbacks,
+                                ),
+                                result=data,
+                                prompt_tokens=oc_result.prompt_tokens,
+                                completion_tokens=oc_result.completion_tokens,
+                                cost_credits=oc_result.cost_credits,
+                                model=oc_result.model or "",
+                            )
+                    except Exception as _e:  # noqa: BLE001
+                        logger.warning(
+                            "improve.checkpoint_save_failed (non-fatal): {}", _e,
+                        )
+                except Exception as e:
+                    logger.error(
+                        "improve.chunk_failed project={} mr={} file={} err={}",
+                        ctx.project_id, ctx.mr_iid, label, e,
+                    )
+                    failed_chunks.append((label, e))
+                    # 单个 chunk 失败不影响其他 (batch 失败 = 全组空结果, 不拆分重试)
+                    chunk_results.append({"summary_md": "", "suggestions": []})
+                _fill_workers()
+    finally:
+        timed_out_groups = pending_groups + list(futures.values())
+        # 超时后不再等待未完成分片; 其工作线程随 LLM 剩余超时自然退出或被丢弃.
+        pool.shutdown(wait=False, cancel_futures=True)
 
     # 全部 chunk 都失败 → 整体失败. 否则 merge_chunks 会把空结果包装成
     # 「未发现问题」, run 记 success, provider 故障 (限流/超时) 被静默吞掉.
@@ -478,6 +621,28 @@ def run(ctx: RunContext) -> dict[str, Any]:
             + f"\n\n> ⚠️ 本次有 {len(failed_chunks)}/{len(groups)} 个分片调用失败，"
             "检视结果可能不完整。"
         )
+    if timed_out_groups:
+        discarded = len(timed_out_groups)
+        completed = len(groups) - discarded
+        logger.warning(
+            "improve.review_deadline_hit project={} mr={} limit_s={} completed={}/{} "
+            "discarded={} elapsed={:.1f}s",
+            ctx.project_id, ctx.mr_iid, max_seconds, completed, len(groups),
+            discarded, time.monotonic() - run_started,
+        )
+        limit_txt = f"（{max_seconds}s）" if max_seconds > 0 else ""
+        merged["summary_md"] = (
+            (merged.get("summary_md") or "").rstrip()
+            + f"\n\n> ⏱ 本次检视超过时间上限{limit_txt}，已完成 {completed}/{len(groups)} 个分片，"
+            f"其余 {discarded} 个分片未检视（已丢弃）。"
+        )
+        merged["_review_deadline_hit"] = True
+        merged["_review_deadline_info"] = {
+            "completed": completed,
+            "total": len(groups),
+            "discarded": discarded,
+            "max_seconds": max_seconds,
+        }
     return merged
 
 

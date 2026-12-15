@@ -560,7 +560,7 @@ def build_agent_copy_block(
 
 
 # 这些段落无法变成 inline suggestion (被截断 / 不在 diff 内), 但必须让 reviewer 看到.
-_MARKER_PREFIXES = ("> ⏭️", "> ✂️", "> 跨文件影响", "> 无法自动应用")
+_MARKER_PREFIXES = ("> ⏭️", "> ✂️", "> ⏱", "> 跨文件影响", "> 无法自动应用")
 # validation 的截断提示用 ℹ️; 只保留真正报告"没展示"的行, 否则会把
 # build_summary_v2 自己重算的 "已发过" 重复行也带进来.
 _TRUNCATION_HINTS = ("未展示",)

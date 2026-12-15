@@ -356,3 +356,316 @@ def test_run_raises_when_all_chunks_fail(tmp_path):
 
     with pytest.raises(RuntimeError, match="credit usage limit"):
         run(ctx)
+
+
+def test_review_deadline_returns_completed_and_discards_unfinished(tmp_path, monkeypatch):
+    """到达检视截止时间: 返回已完成分片结果，未完成分片丢弃且不写已检视状态."""
+    import threading
+    import time
+
+    from reviewagent.llm.base import LLMResult
+    import reviewagent.telemetry.store as store_mod
+
+    upserted: list[str] = []
+
+    class _Store:
+        def get_file_review_states(self, *_args):
+            return {}
+
+        def list_suggestions(self, **_kwargs):
+            return []
+
+        def upsert_file_review_state(self, **kwargs):
+            upserted.append(kwargs["file_path"])
+
+    monkeypatch.setattr(store_mod, "get_store", lambda: _Store())
+
+    release = threading.Event()
+    called: list[str] = []
+
+    def _fake_chunk(prompt, ws, fp):
+        called.append(fp)
+        if fp == "a.py":
+            return LLMResult(
+                data={
+                    "summary_md": "",
+                    "suggestions": [{
+                        "file": "a.py", "start_line": 1, "severity": "medium",
+                        "header": "h", "rationale": "r", "label": "potential bug",
+                    }],
+                },
+                prompt_tokens=1, completion_tokens=1, model="test",
+            )
+        if fp == "b.py":
+            release.wait(timeout=2.0)
+            return LLMResult(
+                data={"summary_md": "", "suggestions": []},
+                prompt_tokens=1, completion_tokens=1, model="test",
+            )
+        raise AssertionError(f"超时后不应再启动分片: {fp}")
+
+    cfg = dataclasses.replace(
+        current(),
+        review_exclude_extensions=(),
+        improve_batch_enabled=False,
+        improve_parallel_workers=1,
+    )
+    ctx = _ctx(
+        tmp_path,
+        diff_line_map=lambda: {"a.py": {1}, "b.py": {2}, "c.py": {3}},
+        cfg=cfg,
+        split_diff=lambda diff_file, files: {fp: "+x = 1\n" for fp in files},
+        head_sha=lambda: "head-1",
+        call_chunk=_fake_chunk,
+    )
+    ctx.policy = SimpleNamespace(
+        score_suggestion=lambda s: 100,
+        test_feature_density=lambda fp, n: 0.0,
+    )
+    ctx.review_deadline = time.monotonic() + 0.2
+
+    t0 = time.monotonic()
+    result = run(ctx)
+    elapsed = time.monotonic() - t0
+    release.set()
+
+    assert elapsed < 1.0
+    assert called == ["a.py", "b.py"]
+    assert upserted == ["a.py"]
+    assert [s["file"] for s in result["suggestions"]] == ["a.py"]
+    assert "已完成 1/3 个分片" in result["summary_md"]
+    assert "其余 2 个分片未检视（已丢弃）" in result["summary_md"]
+    assert result["_review_deadline_hit"] is True
+    assert result["_review_deadline_info"]["completed"] == 1
+    assert result["_review_deadline_info"]["discarded"] == 2
+
+
+def test_chunk_checkpoint_saved_and_reused_on_retry(tmp_path, monkeypatch):
+    """已完成分片落盘；同 head/blob 重试直接复用 checkpoint，不再调 LLM."""
+    from reviewagent.llm.base import LLMResult
+    import reviewagent.telemetry.store as store_mod
+
+    saved: dict[str, dict] = {}
+    upserted_files: list[str] = []
+
+    class _Store:
+        def get_file_review_states(self, *_args):
+            return {}
+
+        def list_suggestions(self, **_kwargs):
+            return []
+
+        def upsert_file_review_state(self, **kwargs):
+            upserted_files.append(kwargs["file_path"])
+
+        def get_improve_checkpoints(self, *, project_id, mr_iid, head_sha):
+            return dict(saved)
+
+        def upsert_improve_checkpoint(self, **kwargs):
+            saved[kwargs["group_hash"]] = {
+                "context_fingerprint": kwargs["context_fingerprint"],
+                "result": kwargs["result"],
+                "prompt_tokens": kwargs["prompt_tokens"],
+                "completion_tokens": kwargs["completion_tokens"],
+                "cost_credits": kwargs["cost_credits"],
+                "model": kwargs["model"],
+            }
+
+    monkeypatch.setattr(store_mod, "get_store", lambda: _Store())
+
+    calls: list[str] = []
+
+    def _fake_chunk(prompt, ws, fp):
+        calls.append(fp)
+        return LLMResult(
+            data={
+                "summary_md": "",
+                "suggestions": [{
+                    "file": fp, "start_line": 1, "severity": "medium",
+                    "header": "h", "rationale": "r", "label": "potential bug",
+                }],
+            },
+            prompt_tokens=3, completion_tokens=4, model="test",
+        )
+
+    cfg = dataclasses.replace(
+        current(),
+        review_exclude_extensions=(),
+        improve_batch_enabled=False,
+        improve_parallel_workers=1,
+    )
+
+    def _make_ctx():
+        ctx = _ctx(
+            tmp_path,
+            diff_line_map=lambda: {"a.py": {1}, "b.py": {1}},
+            cfg=cfg,
+            split_diff=lambda diff_file, files: {fp: "+x = 1\n" for fp in files},
+            head_sha=lambda: "head-1",
+            call_chunk=_fake_chunk,
+        )
+        ctx.policy = SimpleNamespace(
+            score_suggestion=lambda s: 100,
+            test_feature_density=lambda fp, n: 0.0,
+        )
+        return ctx
+
+    result1 = run(_make_ctx())
+    assert calls == ["a.py", "b.py"]
+    assert len(saved) == 2
+    assert sorted(
+        chk["result"]["suggestions"][0]["file"] for chk in saved.values()
+    ) == ["a.py", "b.py"]
+    assert sorted(s["file"] for s in result1["suggestions"]) == ["a.py", "b.py"]
+
+    # 重试 (例如上一轮发布前进程被杀): 已落盘分片直接复用, 不重新调 LLM
+    result2 = run(_make_ctx())
+    assert calls == ["a.py", "b.py"]
+    assert sorted(s["file"] for s in result2["suggestions"]) == ["a.py", "b.py"]
+    assert upserted_files == ["a.py", "b.py", "a.py", "b.py"]
+
+
+def test_checkpoint_store_roundtrip(tmp_path):
+    """Store checkpoint 增/查/删."""
+    from reviewagent.telemetry.store import Store
+
+    store = Store(tmp_path / "t.db")
+    store.upsert_improve_checkpoint(
+        project_id=7, mr_iid=1, head_sha="h1", group_hash="g1",
+        files=["a.py"],
+        context_fingerprint="ctx1",
+        result={"summary_md": "", "suggestions": [{"file": "a.py"}]},
+        prompt_tokens=2, completion_tokens=3, cost_credits=0.5, model="m",
+    )
+    got = store.get_improve_checkpoints(project_id=7, mr_iid=1, head_sha="h1")
+    assert set(got) == {"g1"}
+    assert got["g1"]["result"]["suggestions"][0]["file"] == "a.py"
+    assert got["g1"]["context_fingerprint"] == "ctx1"
+    assert got["g1"]["prompt_tokens"] == 2
+
+    assert store.delete_improve_checkpoints(project_id=7, mr_iid=1) == 1
+    assert store.get_improve_checkpoints(project_id=7, mr_iid=1, head_sha="h1") == {}
+
+
+def test_improve_publish_propagates_deadline_marker_and_cleans_checkpoints(monkeypatch):
+    from reviewagent.commands import improve as improve_module
+    from reviewagent.commands.improve import ImproveCommand
+    import reviewagent.telemetry.store as store_mod
+
+    cmd = ImproveCommand.__new__(ImproveCommand)
+    cmd.project_id, cmd.mr_iid = 34, 999
+    cmd.gitlab = None
+    monkeypatch.setattr(cmd, "_lazy_deps", lambda: (None, None, None))
+    monkeypatch.setattr(
+        improve_module, "_publish_impl",
+        lambda *a, **kw: {"suggestion_count": 0},
+    )
+    cleaned: list[dict] = []
+
+    class _Store:
+        def delete_improve_checkpoints(self, **kwargs):
+            cleaned.append(kwargs)
+
+    monkeypatch.setattr(store_mod, "get_store", lambda: _Store())
+
+    out = cmd._publish({
+        "summary_md": "",
+        "suggestions": [],
+        "_review_deadline_hit": True,
+        "_review_deadline_info": {"completed": 1, "total": 3, "discarded": 2},
+    })
+
+    assert out["review_deadline_hit"] is True
+    assert out["review_deadline_info"]["discarded"] == 2
+    assert cleaned == [{"project_id": 34, "mr_iid": 999}]
+
+
+def test_maybe_enqueue_resume_after_deadline_respects_max_rounds(monkeypatch):
+    from reviewagent.workers import tasks
+
+    enqueued: list[dict] = []
+
+    def _fake_enqueue(**kwargs):
+        enqueued.append(kwargs)
+        return ["job-r1"]
+
+    monkeypatch.setattr(tasks, "enqueue_mr_chain", _fake_enqueue)
+
+    results = [{
+        "command": "improve", "status": "success",
+        "result": {
+            "status": "success",
+            "review_deadline_hit": True,
+            "review_deadline_info": {"completed": 2, "total": 5, "discarded": 3},
+        },
+    }]
+
+    # round 0 → 入队第 1 轮续跑
+    job = tasks._maybe_enqueue_resume_after_deadline(
+        results=results, project_id=7, mr_iid=1320,
+        triggered_by="webhook", actor_username="u", resume_round=0,
+    )
+    assert job == "job-r1"
+    assert enqueued[-1]["resume_round"] == 1
+    assert enqueued[-1]["bypass_dedup"] is True
+    assert enqueued[-1]["commands"] == ("improve",)
+
+    # round 1 → 入队第 2 轮续跑
+    tasks._maybe_enqueue_resume_after_deadline(
+        results=results, project_id=7, mr_iid=1320,
+        triggered_by="webhook", actor_username="u", resume_round=1,
+    )
+    assert enqueued[-1]["resume_round"] == 2
+
+    # round 2 → 达到 max=2 不再续跑
+    before = len(enqueued)
+    assert tasks._maybe_enqueue_resume_after_deadline(
+        results=results, project_id=7, mr_iid=1320,
+        triggered_by="webhook", actor_username="u", resume_round=2,
+    ) is None
+    assert len(enqueued) == before
+
+    # 无进度 (completed=0) / 未超时 → 不续跑
+    no_progress = [{
+        "command": "improve", "status": "success",
+        "result": {
+            "status": "success", "review_deadline_hit": True,
+            "review_deadline_info": {"completed": 0, "total": 5},
+        },
+    }]
+    assert tasks._maybe_enqueue_resume_after_deadline(
+        results=no_progress, project_id=7, mr_iid=1320,
+        triggered_by="webhook", actor_username="u", resume_round=0,
+    ) is None
+    assert tasks._maybe_enqueue_resume_after_deadline(
+        results=[{"command": "improve", "status": "success", "result": {"status": "success"}}],
+        project_id=7, mr_iid=1320, triggered_by="webhook", actor_username="u",
+        resume_round=0,
+    ) is None
+
+
+def test_call_chunk_caps_timeout_to_remaining_deadline(monkeypatch):
+    """_call_chunk 的 LLM 超时必须按检视剩余时间收紧，保证到点及时退出."""
+    import time
+
+    from reviewagent.commands import improve as improve_module
+
+    cmd = ImproveCommand.__new__(ImproveCommand)
+    cmd.project_id, cmd.mr_iid = 34, 999
+    cmd._review_deadline = time.monotonic() + 30
+    captured: dict = {}
+
+    class _Client:
+        def run(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                prompt_tokens=1, completion_tokens=1, model="m", cost_credits=0.0,
+            )
+
+    monkeypatch.setattr(improve_module, "get_client", lambda: _Client())
+    cmd._call_chunk("p", SimpleNamespace(worktree="."), "a.py")
+    assert 1 <= captured["timeout"] <= 30
+
+    cmd._review_deadline = time.monotonic() - 1
+    with pytest.raises(TimeoutError, match="review deadline exceeded"):
+        cmd._call_chunk("p", SimpleNamespace(worktree="."), "a.py")

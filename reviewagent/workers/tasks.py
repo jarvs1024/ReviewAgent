@@ -312,6 +312,8 @@ def enqueue_mr_chain(
     mr_iid: int,
     triggered_by: str,
     actor_username: str,
+    resume_round: int = 0,
+    bypass_dedup: bool = False,
 ) -> list[str]:
     """把 command 列表变成单个 RQ chain job（并行执行，同 MR 锁保护）.
 
@@ -326,18 +328,19 @@ def enqueue_mr_chain(
     # ⚠️ 2026-11-24: 同一 MR 在前一个任务还在跑时又被 push → 起两个 chain job,
     #    后一个必然抢锁超时, 并让 sweep 把前一个的 running 误标成 failed.
     #    这里在**入队前**去重: 已有活跃 job 就跳过 (增量检视拿的是仓库当前状态).
-    try:
-        active_job = _active_chain_job_for_mr(project_id, mr_iid)
-    except Exception as e:  # noqa: BLE001 - 去重失败不能挡住正常入队
-        logger.warning("chain.dedup_check failed (non-fatal): {}", e)
-        active_job = None
-    if active_job:
-        logger.info(
-            "chain.enqueue_skipped_duplicate commands={} project={} mr={} "
-            "active_job={}",
-            list(commands), project_id, mr_iid, active_job,
-        )
-        return []
+    if not bypass_dedup:
+        try:
+            active_job = _active_chain_job_for_mr(project_id, mr_iid)
+        except Exception as e:  # noqa: BLE001 - 去重失败不能挡住正常入队
+            logger.warning("chain.dedup_check failed (non-fatal): {}", e)
+            active_job = None
+        if active_job:
+            logger.info(
+                "chain.enqueue_skipped_duplicate commands={} project={} mr={} "
+                "active_job={}",
+                list(commands), project_id, mr_iid, active_job,
+            )
+            return []
 
     q = get_queue()
     job = q.enqueue(
@@ -347,6 +350,7 @@ def enqueue_mr_chain(
         mr_iid=mr_iid,
         triggered_by=triggered_by,
         actor_username=actor_username,
+        resume_round=resume_round,
         **_manifest_kwargs(),
         # 并行后 timeout 不再乘以命令数 — 取最慢命令 + 300s buffer + 600s 等锁余量
         job_timeout=config.rq_worker_timeout + 300 + 600,
@@ -668,6 +672,56 @@ def run_suggestion_action(
         raise NotImplementedError(f"unsupported action: {action}")
 
 
+def _improve_deadline_resume_needed(results: list[dict[str, Any]]) -> bool:
+    """chain 结果里 improve 因时间上限被截断且有已完成分片 → 需要续跑."""
+    for item in results:
+        if item.get("command") != "improve":
+            continue
+        res = item.get("result")
+        if not isinstance(res, dict):
+            continue
+        if res.get("status") == "success" and res.get("review_deadline_hit"):
+            info = res.get("review_deadline_info") or {}
+            if int(info.get("completed") or 0) > 0:
+                return True
+    return False
+
+
+def _maybe_enqueue_resume_after_deadline(
+    *,
+    results: list[dict[str, Any]],
+    project_id: int,
+    mr_iid: int,
+    triggered_by: str,
+    actor_username: str,
+    resume_round: int,
+) -> str | None:
+    if not _improve_deadline_resume_needed(results):
+        return None
+    max_rounds = int(getattr(config, "review_resume_max_rounds", 0) or 0)
+    if resume_round >= max_rounds:
+        logger.info(
+            "chain.resume_limit_reached project={} mr={} round={} max={}",
+            project_id, mr_iid, resume_round, max_rounds,
+        )
+        return None
+    job_ids = enqueue_mr_chain(
+        commands=("improve",),
+        project_id=project_id,
+        mr_iid=mr_iid,
+        triggered_by=triggered_by,
+        actor_username=actor_username,
+        resume_round=resume_round + 1,
+        bypass_dedup=True,
+    )
+    job_id = job_ids[0] if job_ids else None
+    logger.info(
+        "chain.resume_enqueued project={} mr={} round={}/{} job={}",
+        project_id, mr_iid, resume_round + 1, max_rounds, job_id,
+    )
+    return job_id
+
+
 def run_mr_chain(
     *,
     commands: list[str],
@@ -675,6 +729,7 @@ def run_mr_chain(
     mr_iid: int,
     triggered_by: str,
     actor_username: str,
+    resume_round: int = 0,
     profile: str = "",
     profile_fingerprint: str = "",
     config_fingerprint: str = "",
@@ -748,6 +803,7 @@ def run_mr_chain(
             entries=[_failed_entry("chain", RuntimeError("lock_timeout"))],
         )
         return [{"command": "lock", "status": "failed", "error": "lock_timeout"}]
+    resume_results: list[dict[str, Any]] = []
     try:
         # 进程外根治假 running: 拿到 per-MR 链锁 ⇒ 此刻该 MR 绝无存活 chain,
         # 任何遗留 running 都是上次 work-horse 被强杀的孤儿, 精确清掉 (无时间阈值误判).
@@ -780,7 +836,8 @@ def run_mr_chain(
                     mr_iid=mr_iid,
                     entries=[_status_entry(cmd, result)],
                 )
-                return [{"command": cmd, "status": "success", "result": result}]
+                resume_results = [{"command": cmd, "status": "success", "result": result}]
+                return resume_results
             except Exception as e:
                 logger.error(
                     "chain.run_{} failed project={} mr={} err={}",
@@ -835,6 +892,7 @@ def run_mr_chain(
             mr_iid=mr_iid,
             entries=[status_entries_map[cmd] for cmd in commands],
         )
+        resume_results = ordered_results
         return ordered_results
     except Exception as exc:
         _publish_status_non_fatal(
@@ -849,3 +907,18 @@ def run_mr_chain(
         except Exception as e:
             logger.warning("chain.lock_release failed project={} mr={} err={}",
                            project_id, mr_iid, e)
+        if resume_results:
+            try:
+                _maybe_enqueue_resume_after_deadline(
+                    results=resume_results,
+                    project_id=project_id,
+                    mr_iid=mr_iid,
+                    triggered_by=triggered_by,
+                    actor_username=actor_username,
+                    resume_round=resume_round,
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "chain.resume_enqueue_failed (non-fatal) project={} mr={} err={}",
+                    project_id, mr_iid, e,
+                )

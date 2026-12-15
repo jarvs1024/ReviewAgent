@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -203,6 +204,24 @@ CREATE TABLE IF NOT EXISTS reviewed_file_state (
     ruleset_fingerprint TEXT,              -- 记录时的 RuleSet 指纹; NULL=未知 (旧库/旧行)
     reviewed_at     TIMESTAMP NOT NULL,
     PRIMARY KEY (project_id, mr_iid, file_path)
+);
+
+-- improve_chunk_checkpoints: 分片级断点 (超时/进程被杀后重试直接复用已完成分片, 不重复调 LLM)
+-- 成功 publish 后按 (project_id, mr_iid) 删除; head_sha + context_fingerprint 不一致自动失效.
+CREATE TABLE IF NOT EXISTS improve_chunk_checkpoints (
+    project_id          INTEGER NOT NULL,
+    mr_iid              INTEGER NOT NULL,
+    head_sha            TEXT NOT NULL,
+    group_hash          TEXT NOT NULL,
+    files_json          TEXT,
+    context_fingerprint TEXT NOT NULL,
+    result_json         TEXT NOT NULL,
+    prompt_tokens       INTEGER DEFAULT 0,
+    completion_tokens   INTEGER DEFAULT 0,
+    cost_credits        REAL DEFAULT 0,
+    model               TEXT,
+    created_at          TIMESTAMP NOT NULL,
+    PRIMARY KEY (project_id, mr_iid, head_sha, group_hash)
 );
 """
 
@@ -1791,6 +1810,92 @@ class Store:
             }
             for row in rows
         }
+
+    def upsert_improve_checkpoint(
+        self, *, project_id: int, mr_iid: int, head_sha: str,
+        group_hash: str, files: list[str] | None = None,
+        context_fingerprint: str, result: dict[str, Any],
+        prompt_tokens: int = 0, completion_tokens: int = 0,
+        cost_credits: float = 0.0, model: str = "",
+    ) -> None:
+        """保存单个 improve 分片的 LLM 结果，供超时/被杀后的重试直接复用."""
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO improve_chunk_checkpoints
+                    (project_id, mr_iid, head_sha, group_hash, files_json,
+                     context_fingerprint, result_json, prompt_tokens,
+                     completion_tokens, cost_credits, model, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, mr_iid, head_sha, group_hash) DO UPDATE SET
+                    files_json=excluded.files_json,
+                    context_fingerprint=excluded.context_fingerprint,
+                    result_json=excluded.result_json,
+                    prompt_tokens=excluded.prompt_tokens,
+                    completion_tokens=excluded.completion_tokens,
+                    cost_credits=excluded.cost_credits,
+                    model=excluded.model,
+                    created_at=excluded.created_at
+                """,
+                (
+                    project_id, mr_iid, head_sha, group_hash,
+                    json.dumps(files or [], ensure_ascii=False),
+                    context_fingerprint,
+                    json.dumps(result or {}, ensure_ascii=False),
+                    int(prompt_tokens or 0), int(completion_tokens or 0),
+                    float(cost_credits or 0.0), model or "",
+                    _fmt_dt(_utcnow()),
+                ),
+            )
+
+    def get_improve_checkpoints(
+        self, *, project_id: int, mr_iid: int, head_sha: str,
+    ) -> dict[str, dict[str, Any]]:
+        """读取某 MR 当前 head 的已落盘分片结果，返回 {group_hash: checkpoint}."""
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT group_hash, files_json, context_fingerprint, result_json,
+                       prompt_tokens, completion_tokens, cost_credits, model
+                FROM improve_chunk_checkpoints
+                WHERE project_id=? AND mr_iid=? AND head_sha=?
+                """,
+                (project_id, mr_iid, head_sha),
+            ).fetchall()
+        result: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                data = json.loads(row["result_json"] or "{}")
+            except Exception:  # noqa: BLE001 - 坏数据当未命中, 下次重算
+                continue
+            result[row["group_hash"]] = {
+                "context_fingerprint": row["context_fingerprint"],
+                "result": data,
+                "prompt_tokens": row["prompt_tokens"] or 0,
+                "completion_tokens": row["completion_tokens"] or 0,
+                "cost_credits": row["cost_credits"] or 0.0,
+                "model": row["model"] or "",
+            }
+        return result
+
+    def delete_improve_checkpoints(
+        self, *, project_id: int, mr_iid: int, head_sha: str | None = None,
+    ) -> int:
+        """清理分片断点（publish 成功后调用）；head_sha=None 时清该 MR 全部."""
+        with self._conn() as conn:
+            if head_sha:
+                cur = conn.execute(
+                    "DELETE FROM improve_chunk_checkpoints "
+                    "WHERE project_id=? AND mr_iid=? AND head_sha=?",
+                    (project_id, mr_iid, head_sha),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM improve_chunk_checkpoints "
+                    "WHERE project_id=? AND mr_iid=?",
+                    (project_id, mr_iid),
+                )
+            return int(cur.rowcount or 0)
 
     def suggestion_stats(self, project_id: int, mr_iid: int) -> dict:
         """MR 级建议统计 —— 与「检视汇总」表**同源同口径**.

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -171,8 +172,11 @@ class ImproveCommand(BaseCommand):
         from reviewagent.review.runner import Callbacks, RunContext, run
 
         profile, rule_set, policy = self._lazy_deps()
+        max_seconds = int(getattr(globals()["config"], "review_max_seconds", 0) or 0)
+        review_deadline = (time.monotonic() + max_seconds) if max_seconds > 0 else None
+        self._review_deadline = review_deadline
         ctx = RunContext(
-            project_id=self.project_id, mr_iid=self.mr_iid, ws=ws,
+            project_id=self.project_id, mr_iid=self.mr_iid, ws=ws, review_deadline=review_deadline,
             repo_context=getattr(self, "repo_context", "") or "",
             cfg=globals()["config"], profile=profile, rule_set=rule_set,
             dynamic_rules=self._dynamic_rules, policy=policy,
@@ -208,13 +212,20 @@ class ImproveCommand(BaseCommand):
             "improve.chunk_start project={} mr={} file={}",
             self.project_id, self.mr_iid, file_path,
         )
+        timeout = config.rq_worker_timeout
+        deadline = getattr(self, "_review_deadline", None)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("review deadline exceeded")
+            timeout = max(1, min(timeout, int(remaining)))
         client = get_client()
         oc_result = client.run(
             agent=self.DEFAULT_AGENT,
             prompt=prompt,
             workdir=ws.worktree,
             files=[],  # 不内联文件，prompt 里已包含 diff
-            timeout=config.rq_worker_timeout,
+            timeout=timeout,
         )
         logger.info(
             "improve.chunk_done project={} mr={} file={} tokens_in={} tokens_out={}",
@@ -1254,10 +1265,24 @@ class ImproveCommand(BaseCommand):
             help_footer=self.HELP_TEXT_FOOTER,
             help_footer_text_only=self.HELP_TEXT_FOOTER_TEXT_ONLY,
         )
-        return _publish_impl(
+        result = _publish_impl(
             ctx, agent_result, rule_set=rule_set, profile=_profile,
             cfg=globals()["config"], callbacks=callbacks,
         )
+        if isinstance(agent_result, dict) and agent_result.get("_review_deadline_hit"):
+            result["review_deadline_hit"] = True
+            result["review_deadline_info"] = (
+                agent_result.get("_review_deadline_info") or {}
+            )
+        try:
+            from reviewagent.telemetry.store import get_store
+
+            get_store().delete_improve_checkpoints(
+                project_id=self.project_id, mr_iid=self.mr_iid,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("improve.checkpoint_cleanup_failed (non-fatal): {}", e)
+        return result
 
     @staticmethod
     def _extract_guardrail_markers(summary_md: str) -> list[str]:
