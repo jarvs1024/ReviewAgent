@@ -698,26 +698,28 @@ def _maybe_enqueue_resume_after_deadline(
 ) -> str | None:
     if not _improve_deadline_resume_needed(results):
         return None
-    max_rounds = int(getattr(config, "review_resume_max_rounds", 0) or 0)
-    if resume_round >= max_rounds:
+    max_rounds = int(getattr(config, "review_max_rounds", 2) or 2)
+    total_rounds = resume_round + 1  # 含首轮: resume_round=0 即第 1 轮
+    if total_rounds >= max_rounds:
         logger.info(
             "chain.resume_limit_reached project={} mr={} round={} max={}",
-            project_id, mr_iid, resume_round, max_rounds,
+            project_id, mr_iid, total_rounds, max_rounds,
         )
         return None
+    next_round = resume_round + 1  # 下一轮在 run_mr_chain 中的 resume_round 值
     job_ids = enqueue_mr_chain(
         commands=("improve",),
         project_id=project_id,
         mr_iid=mr_iid,
         triggered_by=triggered_by,
         actor_username=actor_username,
-        resume_round=resume_round + 1,
+        resume_round=next_round,
         bypass_dedup=True,
     )
     job_id = job_ids[0] if job_ids else None
     logger.info(
         "chain.resume_enqueued project={} mr={} round={}/{} job={}",
-        project_id, mr_iid, resume_round + 1, max_rounds, job_id,
+        project_id, mr_iid, next_round + 1, max_rounds, job_id,
     )
     return job_id
 

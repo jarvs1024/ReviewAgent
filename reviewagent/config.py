@@ -78,7 +78,7 @@ class Config:
     rq_worker_timeout: int = 1200  # RQ job_timeout（秒），必须 >= max(QODERCLI_TIMEOUT, OPENCODE_TIMEOUT) + 300s buffer，否则 RQ 会 SIGKILL horse 引发 stuck-run
     rq_worker_count: int = 3  # 并发 worker 数
     review_max_seconds: int = 1800  # 单次 improve 检视最长时间(秒), 超时返回已完成分片结果并丢弃未检视分片; 0=不限
-    review_resume_max_rounds: int = 2  # 超时截断后自动续跑的最大轮数 (不含首轮); 0=不自动续跑
+    review_max_rounds: int = 2  # 同 MR 一次检视任务链最多轮数(含首轮), 超时截断后自动续跑计入; 1=仅首轮不续跑
 
     # ---- 命令链（每个 MR 按顺序串行执行）----
     # 检视顺序统一为 describe → improve: describe 先产出 MR title + description 概要,

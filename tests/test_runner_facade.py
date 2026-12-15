@@ -600,7 +600,7 @@ def test_maybe_enqueue_resume_after_deadline_respects_max_rounds(monkeypatch):
         },
     }]
 
-    # round 0 → 入队第 1 轮续跑
+    # round 0 (总第 1 轮) → 入队第 2 轮续跑
     job = tasks._maybe_enqueue_resume_after_deadline(
         results=results, project_id=7, mr_iid=1320,
         triggered_by="webhook", actor_username="u", resume_round=0,
@@ -610,18 +610,11 @@ def test_maybe_enqueue_resume_after_deadline_respects_max_rounds(monkeypatch):
     assert enqueued[-1]["bypass_dedup"] is True
     assert enqueued[-1]["commands"] == ("improve",)
 
-    # round 1 → 入队第 2 轮续跑
-    tasks._maybe_enqueue_resume_after_deadline(
-        results=results, project_id=7, mr_iid=1320,
-        triggered_by="webhook", actor_username="u", resume_round=1,
-    )
-    assert enqueued[-1]["resume_round"] == 2
-
-    # round 2 → 达到 max=2 不再续跑
+    # round 1 (总第 2 轮) → 达到总轮数 max=2 不再续跑
     before = len(enqueued)
     assert tasks._maybe_enqueue_resume_after_deadline(
         results=results, project_id=7, mr_iid=1320,
-        triggered_by="webhook", actor_username="u", resume_round=2,
+        triggered_by="webhook", actor_username="u", resume_round=1,
     ) is None
     assert len(enqueued) == before
 

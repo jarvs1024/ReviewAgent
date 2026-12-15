@@ -71,7 +71,7 @@ SCHEMA: tuple[FieldSpec, ...] = (
     FieldSpec("rq_weekly_queue_name", str, "review-weekly", env="RQ_WEEKLY_QUEUE_NAME", scope="instance"),
     FieldSpec("rq_worker_timeout", int, 1200, env="RQ_WORKER_TIMEOUT", scope="instance", minimum=1),
     FieldSpec("review_max_seconds", int, 1800, env="REVIEW_MAX_SECONDS", scope="instance", minimum=0),
-    FieldSpec("review_resume_max_rounds", int, 2, env="REVIEW_RESUME_MAX_ROUNDS", scope="instance", minimum=0),
+    FieldSpec("review_max_rounds", int, 2, env="REVIEW_MAX_ROUNDS", scope="instance", minimum=1),
     FieldSpec("rq_worker_count", int, 3, env="RQ_WORKER_COUNT", scope="instance", minimum=1),
     FieldSpec("pr_commands", tuple, ("describe", "improve"), env="PR_COMMANDS", scope="instance"),
     FieldSpec("push_commands", tuple, ("describe", "improve"), env="PUSH_COMMANDS", scope="instance"),
